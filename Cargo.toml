@@ -3,6 +3,7 @@ name = "cutdesk"
 version = "0.1.0"
 edition = "2024"
 description = "A simple video editor"
+license = "MIT"
 
 [dependencies]
 ab_glyph = "0.2.33"

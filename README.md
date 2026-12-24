@@ -136,3 +136,7 @@ only when asked for. The last two download their models:
 
 To add a language, add it to `Lang` in `lang.rs` and write one more `Text`. The
 compiler lists anything that is missing.
+
+## License
+
+[MIT](LICENSE)
