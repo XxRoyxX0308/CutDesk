@@ -35,6 +35,8 @@ pub struct Inspector {
 /// Things the panel cannot do by itself.
 pub enum Request {
     MakeSubtitles(u64),
+    ReadAloud(u64),
+    ChangeVoice(u64),
     /// Select a clip and go there.
     Show(u64),
 }
@@ -179,7 +181,9 @@ impl Inspector {
         );
         ui.checkbox(&mut style.bold, t.bold);
         size_slider(ui, &mut clip.look, t);
-        subtitle_list(ui, project, id, t)
+        let read = ui.button(format!("{}  {}", icon::USER_SOUND, t.read_aloud));
+        let read = read.clicked().then_some(Request::ReadAloud(id));
+        read.or(subtitle_list(ui, project, id, t))
     }
 }
 
@@ -213,6 +217,9 @@ fn subtitle_list(ui: &mut Ui, project: &mut Project, id: u64, t: &Text) -> Optio
 
 /// Icon and name of a clip.
 pub fn describe(clip: &Clip) -> (&'static str, String) {
+    if let Some(voice) = &clip.voice {
+        return (icon::USER_SOUND, voice.text.replace('\n', " "));
+    }
     match clip.media() {
         Some(media) => {
             let symbol = match media.kind {
@@ -409,6 +416,13 @@ fn time(ui: &mut Ui, project: &mut Project, id: u64, t: &Text) -> Option<Request
     let (lane, index) = project.spot(id)?;
     let clip = project.get(id)?;
     let (is_still, length, speed) = (clip.is_still(), clip.len(), clip.speed);
+    if clip.voice.is_some() {
+        let button = ui.button(format!("{}  {}", icon::PENCIL_SIMPLE, t.change_words));
+        if button.clicked() {
+            return Some(Request::ChangeVoice(id));
+        }
+        ui.add_space(2.0);
+    }
     if lane != Lane::Main {
         let mut at = clip.at;
         if number_row(ui, t.starts_at, &mut at) {
@@ -496,7 +510,7 @@ const SPEED: std::ops::RangeInclusive<f32> = 0.25..=4.0;
 
 /// How a value is written: what it is multiplied by, and what stands behind it.
 #[derive(Clone, Copy)]
-struct Unit {
+pub struct Unit {
     factor: f32,
     suffix: &'static str,
     decimals: usize,
@@ -517,7 +531,7 @@ impl Unit {
 const PERCENT: Unit = Unit::new(100.0, "%", 1);
 const DEGREES: Unit = Unit::new(1.0, "\u{B0}", 1);
 const SECONDS: Unit = Unit::new(1.0, " s", 2);
-const TIMES: Unit = Unit::new(1.0, "x", 2);
+pub const TIMES: Unit = Unit::new(1.0, "x", 2);
 
 /// Reads a number as people type it: with or without its unit, and also with the wide digits
 /// that Chinese keyboards produce.
@@ -561,7 +575,7 @@ fn number(ui: &mut Ui, name: &str, value: &mut f64, range: [f64; 2], unit: Unit)
     *value != before
 }
 
-fn row_name(ui: &mut Ui, name: &str) {
+pub fn row_name(ui: &mut Ui, name: &str) {
     // The controls themselves carry the name for screen readers.
     let (rect, _) = ui.allocate_exact_size(vec2(NAME, 22.0), Sense::hover());
     let ink = ui.visuals().text_color();
@@ -608,7 +622,7 @@ fn slider(
 const NAME: f32 = 84.0;
 
 /// Name, slider and number in one row. Returns whether the user changed it.
-fn slider_with(
+pub fn slider_with(
     ui: &mut Ui,
     name: &str,
     value: &mut f32,

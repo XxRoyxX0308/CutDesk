@@ -6,17 +6,15 @@
 //! Steps: find where someone speaks, join those parts into one short recording, let Whisper
 //! write it down, and cut the words into lines at sentence ends and pauses.
 
-use crate::ffmpeg::{AudioReader, Section, Tools, quiet_command};
+use crate::ffmpeg::{AudioReader, Section, Tools, quiet_command, write_wav};
+use crate::job::{Contents, Failure, Item, Job, Kit, Shared, other};
 use crate::model::Media;
 use ferrous_opencc::{OpenCC, config::BuiltinConfig};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, Read};
+use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The language that is spoken.
@@ -69,33 +67,21 @@ pub struct Line {
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Failure {
-    Cancelled,
-    NoSpeech,
-    Download(String),
-    Other(String),
-}
-
-fn other(error: impl std::fmt::Display) -> Failure {
-    Failure::Other(error.to_string())
-}
-
 // ---- The program and its model ----
 
-struct Item {
-    url: &'static str,
-    file: &'static str,
-    size: u64,
-    sha256: &'static str,
-}
-
-// Exact versions with checksums, so nothing else can ever be run or loaded.
+const ITEMS: &[Item] = &[PROGRAM, VOICE_MODEL, SPEECH_MODEL];
 const PROGRAM: Item = Item {
     url: "https://github.com/ggml-org/whisper.cpp/releases/download/b5907/whisper-bin-x64.zip",
     file: "whisper.zip",
     size: 9_168_428,
     sha256: "ecca07b277d943e9b9f4712856a144b857271a6b333104e511e1988e80db582b",
+    contents: Some(Contents {
+        is_wanted: |file| {
+            let is_library = file.starts_with("ggml") || file == "whisper.dll";
+            is_library && file.ends_with(".dll") || file == LISTENER || file == VOICE_FINDER
+        },
+        last: LISTENER,
+    }),
 };
 const VOICE_MODEL: Item = Item {
     url: "https://huggingface.co/ggml-org/whisper-vad/resolve/\
@@ -103,6 +89,7 @@ const VOICE_MODEL: Item = Item {
     file: "voice.bin",
     size: 885_098,
     sha256: "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
+    contents: None,
 };
 const SPEECH_MODEL: Item = Item {
     url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/\
@@ -110,221 +97,39 @@ const SPEECH_MODEL: Item = Item {
     file: "speech.bin",
     size: 574_041_195,
     sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+    contents: None,
 };
-const ITEMS: [&Item; 3] = [&PROGRAM, &VOICE_MODEL, &SPEECH_MODEL];
 
 const LISTENER: &str = "whisper-cli.exe";
 const VOICE_FINDER: &str = "whisper-vad-speech-segments.exe";
 
-/// Where the program and its model are kept.
-#[derive(Clone, Debug)]
+/// The program and its models.
+#[derive(Clone)]
 pub struct Speech {
-    dir: PathBuf,
+    kit: Kit,
 }
 
 impl Speech {
     pub fn new(dir: PathBuf) -> Speech {
-        Speech { dir }
+        Speech { kit: Kit { dir, items: ITEMS } }
     }
 
     pub fn default_dir() -> Option<PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("HOME"))?;
-        Some(PathBuf::from(base).join("CutDesk").join("speech"))
+        Kit::default_dir("speech")
     }
 
     pub fn is_installed(&self) -> bool {
-        [LISTENER, VOICE_FINDER, VOICE_MODEL.file, SPEECH_MODEL.file]
-            .iter()
-            .all(|file| self.dir.join(file).is_file())
+        self.kit.is_installed()
     }
 
-    pub fn download_megabytes() -> u64 {
-        ITEMS.iter().map(|item| item.size).sum::<u64>() / 1_000_000
+    pub fn megabytes(&self) -> u64 {
+        self.kit.megabytes()
     }
 
-    /// Loads everything that is missing, all at once, as one of the servers can be slow.
-    fn install(&self, shared: &Shared) -> Result<(), Failure> {
-        std::fs::create_dir_all(&self.dir).map_err(other)?;
-        let total: u64 = ITEMS.iter().map(|item| item.size).sum();
-        let loaded = ITEMS.map(|_| AtomicU64::new(0));
-        let has_failed = AtomicBool::new(false);
-        let must_stop = || shared.cancel.load(Relaxed) || has_failed.load(Relaxed);
-        let outcomes = std::thread::scope(|scope| {
-            let (loaded, has_failed, must_stop) = (&loaded, &has_failed, &must_stop);
-            let workers: Vec<_> = (0..ITEMS.len())
-                .map(|i| {
-                    scope.spawn(move || {
-                        let on_progress = |bytes| {
-                            loaded[i].store(bytes, Relaxed);
-                            let sum: u64 = loaded.iter().map(|bytes| bytes.load(Relaxed)).sum();
-                            shared.report(sum as f64 / total as f64);
-                        };
-                        let outcome = self.install_item(ITEMS[i], must_stop, &on_progress);
-                        has_failed.fetch_or(outcome.is_err(), Relaxed);
-                        outcome
-                    })
-                })
-                .collect();
-            workers.into_iter().map(|w| w.join().expect("no panics")).collect::<Vec<_>>()
-        });
-        // A failure also stops the others. Report the one that caused it.
-        let mut failures: Vec<Failure> = outcomes.into_iter().filter_map(Result::err).collect();
-        failures.sort_by_key(|failure| *failure == Failure::Cancelled);
-        failures.into_iter().next().map_or(Ok(()), Err)
-    }
-
-    fn install_item(
-        &self,
-        item: &Item,
-        must_stop: &dyn Fn() -> bool,
-        on_progress: &dyn Fn(u64),
-    ) -> Result<(), Failure> {
-        let is_program = item.file == PROGRAM.file;
-        let result = if is_program { LISTENER } else { item.file };
-        if !self.dir.join(result).is_file() {
-            let mut outcome = self.download(item, must_stop, on_progress);
-            for _ in 0..3 {
-                if !matches!(outcome, Err(Failure::Download(_))) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-                outcome = self.download(item, must_stop, on_progress);
-            }
-            outcome?;
-            if is_program {
-                self.unpack()?;
-            }
-        }
-        on_progress(item.size);
-        Ok(())
-    }
-
-    /// Continues where an earlier try stopped, and checks the result.
-    fn download(
-        &self,
-        item: &Item,
-        must_stop: &dyn Fn() -> bool,
-        on_progress: &dyn Fn(u64),
-    ) -> Result<(), Failure> {
-        let failed = |error: &dyn std::fmt::Display| Failure::Download(error.to_string());
-        let part = self.dir.join(format!("{}.part", item.file));
-        let mut file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&part)
-            .map_err(other)?;
-        let mut buffer = vec![0; 1 << 18];
-        let mut hash = Sha256::new();
-        let mut have = 0u64;
-        loop {
-            let count = file.read(&mut buffer).map_err(other)?;
-            if count == 0 {
-                break;
-            }
-            hash.update(&buffer[..count]);
-            have += count as u64;
-        }
-
-        if have < item.size {
-            let tls = ureq::tls::TlsConfig::builder()
-                .provider(ureq::tls::TlsProvider::NativeTls)
-                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-                .build();
-            let agent = ureq::Agent::config_builder()
-                .tls_config(tls)
-                .timeout_connect(Some(Duration::from_secs(20)))
-                .timeout_recv_response(Some(Duration::from_secs(30)))
-                .build()
-                .new_agent();
-            let mut request = agent.get(item.url);
-            if have > 0 {
-                request = request.header("Range", format!("bytes={have}-"));
-            }
-            let response = request.call().map_err(|e| failed(&e))?;
-            if have > 0 && response.status().as_u16() != 206 {
-                // The server sends everything again.
-                file.set_len(0).map_err(other)?;
-                file.rewind().map_err(other)?;
-                hash = Sha256::new();
-                have = 0;
-            }
-            let mut body = response.into_body().into_reader();
-            loop {
-                if must_stop() {
-                    return Err(Failure::Cancelled);
-                }
-                let count = body.read(&mut buffer).map_err(|e| failed(&e))?;
-                if count == 0 {
-                    break;
-                }
-                file.write_all(&buffer[..count]).map_err(other)?;
-                hash.update(&buffer[..count]);
-                have += count as u64;
-                on_progress(have);
-            }
-        }
-        drop(file);
-        if have < item.size {
-            return Err(failed(&"connection closed early"));
-        }
-        let sum: String = hash.finalize().iter().map(|b| format!("{b:02x}")).collect();
-        if sum != item.sha256 {
-            let _ = std::fs::remove_file(&part);
-            return Err(failed(&"the file arrived damaged"));
-        }
-        std::fs::rename(&part, self.dir.join(item.file)).map_err(other)
-    }
-
-    /// Takes only the needed programs out of the archive.
-    fn unpack(&self) -> Result<(), Failure> {
-        let archive = self.dir.join(PROGRAM.file);
-        let mut zip = zip::ZipArchive::new(File::open(&archive).map_err(other)?).map_err(other)?;
-        let mut names: Vec<String> =
-            zip.file_names().filter_map(|name| Some(name.ok()?.into_owned())).collect();
-        // The listener comes last: once it is there, everything is.
-        names.sort_by_key(|name| name.ends_with(LISTENER));
-        for name in names {
-            let Some(file) = Path::new(&name).file_name().and_then(|f| f.to_str()) else { continue };
-            let is_library =
-                file.ends_with(".dll") && (file.starts_with("ggml") || file == "whisper.dll");
-            if is_library || file == LISTENER || file == VOICE_FINDER {
-                let mut from = zip.by_name(&name).map_err(other)?;
-                // Under its real name only when complete.
-                let part = self.dir.join(format!("{file}.part"));
-                let mut to = File::create(&part).map_err(other)?;
-                std::io::copy(&mut from, &mut to).map_err(other)?;
-                drop(to);
-                std::fs::rename(&part, self.dir.join(file)).map_err(other)?;
-            }
-        }
-        drop(zip);
-        let _ = std::fs::remove_file(archive);
-        Ok(())
-    }
-}
-
-// ---- The background job ----
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Phase {
-    Downloading,
-    Listening,
-}
-
-#[derive(Default)]
-struct Shared {
-    listening: AtomicBool,
-    /// Tenths of a percent of the current phase.
-    progress: AtomicU32,
-    cancel: AtomicBool,
-    outcome: Mutex<Option<Result<Vec<Line>, Failure>>>,
-}
-
-impl Shared {
-    fn report(&self, share: f64) {
-        self.progress.store((share.clamp(0.0, 1.0) * 1000.0) as u32, Relaxed);
+    /// Writes down what is said, in the background.
+    pub fn start(&self, tools: Tools, task: Task) -> Job<Vec<Line>> {
+        let speech = self.clone();
+        Job::start(Some(self.kit.clone()), move |shared| speech.listen(&tools, &task, shared))
     }
 }
 
@@ -337,58 +142,6 @@ pub struct Task {
     pub spoken: Spoken,
     /// Whether to write Chinese in traditional characters when the language is found by itself.
     pub traditional: bool,
-}
-
-pub struct Job(Arc<Shared>);
-
-impl Job {
-    pub fn start(speech: Speech, tools: Tools, task: Task) -> Job {
-        let shared = Arc::new(Shared::default());
-        let worker = shared.clone();
-        let is_installed = speech.is_installed();
-        shared.listening.store(is_installed, Relaxed);
-        std::thread::spawn(move || {
-            let result = if is_installed { Ok(()) } else { speech.install(&worker) };
-            let result = result.and_then(|()| {
-                worker.report(0.0);
-                worker.listening.store(true, Relaxed);
-                speech.listen(&tools, &task, &worker)
-            });
-            *worker.outcome.lock().unwrap() = Some(result);
-        });
-        Job(shared)
-    }
-
-    pub fn phase(&self) -> Phase {
-        if self.0.listening.load(Relaxed) { Phase::Listening } else { Phase::Downloading }
-    }
-
-    pub fn progress(&self) -> f32 {
-        self.0.progress.load(Relaxed) as f32 / 1000.0
-    }
-
-    pub fn cancel(&self) {
-        self.0.cancel.store(true, Relaxed);
-    }
-
-    /// Available once.
-    pub fn take_outcome(&self) -> Option<Result<Vec<Line>, Failure>> {
-        self.0.outcome.lock().unwrap().take()
-    }
-}
-
-impl Drop for Job {
-    /// Gives the worker a moment to stop its program and remove its files.
-    fn drop(&mut self) {
-        self.cancel();
-        for _ in 0..20 {
-            // The worker holds the only other reference.
-            if Arc::strong_count(&self.0) == 1 {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
 }
 
 // ---- Listening ----
@@ -425,22 +178,22 @@ impl Speech {
         let samples = read_sound(tools, task, shared)?;
         let length = samples.len() as f64 / RATE as f64;
         let stem = format!("work-{}", std::process::id());
-        let files = WorkFiles { dir: self.dir.clone(), stem };
+        let files = WorkFiles { dir: self.kit.dir.clone(), stem };
 
-        write_wav(&files.path(".wav"), &samples)?;
+        write_wav(&files.path(".wav"), &samples, RATE).map_err(other)?;
         let voice = self.find_voice(&files, shared)?;
         if voice.is_empty() {
             // Whisper would make something up.
             return Err(Failure::NoSpeech);
         }
         let joined = Joined::new(&voice, length);
-        write_wav(&files.path(".wav"), &joined.collect(&samples))?;
+        write_wav(&files.path(".wav"), &joined.collect(&samples), RATE).map_err(other)?;
         drop(samples);
 
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         let threads = (threads * 3 / 4).clamp(1, 16).to_string();
-        let mut cmd = quiet_command(&self.dir.join(LISTENER));
-        cmd.current_dir(&self.dir)
+        let mut cmd = quiet_command(&self.kit.dir.join(LISTENER));
+        cmd.current_dir(&self.kit.dir)
             .args(["-m", SPEECH_MODEL.file, "-f", &files.name(".wav"), "-of", &files.stem])
             .args(["-l", task.spoken.code(), "-t", &threads, "-ojf", "-pp"])
             // Finds out when exactly each word is said.
@@ -475,10 +228,10 @@ impl Speech {
 
     /// Start and end of every stretch in which someone speaks, in seconds.
     fn find_voice(&self, files: &WorkFiles, shared: &Shared) -> Result<Vec<(f64, f64)>, Failure> {
-        let mut cmd = quiet_command(&self.dir.join(VOICE_FINDER));
+        let mut cmd = quiet_command(&self.kit.dir.join(VOICE_FINDER));
         // Less strict than usual, for voices with music.
         let strictness = ["-vt", "0.35"];
-        cmd.current_dir(&self.dir)
+        cmd.current_dir(&self.kit.dir)
             .args(["-vm", VOICE_MODEL.file, "-f", &files.name(".wav")])
             .args(strictness);
         let output = run(cmd, shared, |_| {})?;
@@ -521,7 +274,7 @@ fn run(
             last
         });
         let status = loop {
-            if shared.cancel.load(Relaxed) {
+            if shared.is_cancelled() {
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(Failure::Cancelled);
@@ -547,7 +300,7 @@ fn read_sound(tools: &Tools, task: &Task, shared: &Shared) -> Result<Vec<i16>, F
     let mut samples = Vec::with_capacity(left);
     let mut block = vec![0.0; RATE as usize * 2];
     while left > 0 {
-        if shared.cancel.load(Relaxed) {
+        if shared.is_cancelled() {
             return Err(Failure::Cancelled);
         }
         reader.read(&mut block);
@@ -560,20 +313,6 @@ fn read_sound(tools: &Tools, task: &Task, shared: &Shared) -> Result<Vec<i16>, F
         left -= count;
     }
     Ok(samples)
-}
-
-fn write_wav(path: &Path, samples: &[i16]) -> Result<(), Failure> {
-    let size = samples.len() as u32 * 2;
-    let mut bytes = Vec::with_capacity(size as usize + 44);
-    bytes.extend(b"RIFF");
-    bytes.extend((size + 36).to_le_bytes());
-    bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-    bytes.extend(RATE.to_le_bytes());
-    bytes.extend((RATE * 2).to_le_bytes());
-    bytes.extend(b"\x02\0\x10\0data");
-    bytes.extend(size.to_le_bytes());
-    bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
-    std::fs::write(path, bytes).map_err(other)
 }
 
 /// The spoken parts of a recording, put one after the other. Leaving out silence is faster,
@@ -1086,19 +825,6 @@ mod tests {
         assert_eq!(lines[0].text, "\u{8EDF}\u{9AD4}\u{600E}\u{9EBC}\u{53F0}\u{7063}");
         convert_chinese(&mut lines, false);
         assert_eq!(lines[0].text, "\u{8F6F}\u{4F53}\u{600E}\u{4E48}\u{53F0}\u{6E7E}");
-    }
-
-    #[test]
-    fn damaged_downloads_are_thrown_away() {
-        let dir = std::env::temp_dir().join(format!("cutdesk-damaged-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let part = dir.join("voice.bin.part");
-        std::fs::write(&part, vec![7; VOICE_MODEL.size as usize]).unwrap();
-        let speech = Speech::new(dir.clone());
-        let outcome = speech.download(&VOICE_MODEL, &|| false, &|_| {});
-        assert!(matches!(outcome, Err(Failure::Download(_))), "{outcome:?}");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

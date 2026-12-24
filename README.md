@@ -16,6 +16,7 @@ at the top.
 - Type any number exactly, or use its slider
 - Text with outline or box
 - Subtitles made from speech, in Chinese, English, Japanese and other languages
+- Text to speech, for a script or for the subtitles, without internet
 - Music on its own lanes, mixed with the sound of the videos
 - Speed from 0.25x to 4x, without changing the pitch
 - Fades, and dissolves from one clip into the next
@@ -39,6 +40,7 @@ The movie ends with the picture, so long music is cut off.
 | Set an exact number | Click the number beside a slider, type, and press `Enter` |
 | Add text | `T` |
 | Make subtitles | Click a clip with speech, then "Subtitles" |
+| Have text read aloud | "Voice", or "Read aloud" for a text or subtitle |
 | Play or pause | `Space` |
 | Cut at the playhead | `S` |
 | Copy the selected clip | `Ctrl+D` |
@@ -67,6 +69,26 @@ and a speech model to `%LOCALAPPDATA%\CutDesk\speech`, 584 MB in total. After th
 it works without internet, and the sound never leaves the computer. Delete that
 folder to get the space back.
 
+## Text to speech
+
+"Voice" reads what you type and puts it at the playhead. With a text or subtitle
+selected, it reads that instead, and can read all subtitles at their own times. A
+voice that needs more time than there is until the next subtitle speaks a little
+faster. Click a voice in the timeline to change its words later.
+
+There are two kinds of voices:
+
+- The voices of Windows work right away. For more of them, add a language with
+  speech under Settings > Time & language > Speech.
+- The natural voices, for Mandarin and English, come from the model
+  [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M-v1.1-zh), run by
+  [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). Both are free under the
+  Apache 2.0 license. CutDesk downloads them once, 405 MB, to
+  `%LOCALAPPDATA%\CutDesk\voice`.
+
+Either way, the text never leaves the computer. Sound files for a project are in
+`%APPDATA%\CutDesk\voices`, and those no longer used are deleted at the next start.
+
 ## Building
 
 Needs [Rust](https://rustup.rs) with the Visual Studio C++ build tools, and
@@ -84,8 +106,8 @@ To run on a computer without FFmpeg installed, put `ffmpeg.exe` and
 
 The tests make their own small videos with FFmpeg and drive the real window
 contents off screen. Set `CUTDESK_SHOTS` to an existing folder to save
-screenshots. The tests for the sound device, speed and speech run only when asked
-for. The one for speech downloads the speech model:
+screenshots. The tests for the sound device, speed, speech and natural voices run
+only when asked for. The last two download their models:
 
     cargo test --release --test engine -- --ignored --nocapture --test-threads=1
 
@@ -102,9 +124,12 @@ for. The one for speech downloads the speech model:
 | `export.rs` | Writing the MP4 |
 | `previews.rs` | Thumbnails and waveforms |
 | `speech.rs` | Speech to subtitles |
+| `voice.rs`, `kokoro.rs` | Text to speech, and its natural voices |
+| `job.rs` | Long work in the background, and downloads |
 | `app.rs` | The window |
 | `stage.rs` | The picture, with its handles |
 | `inspector.rs` | The panel on the right |
+| `voice_dialog.rs` | The window for text to speech |
 | `timeline.rs` | The timeline |
 | `lang.rs` | All interface text, in every language |
 | `theme.rs`, `store.rs` | Looks, and automatic saving |

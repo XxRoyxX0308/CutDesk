@@ -821,6 +821,7 @@ dependencies = [
  "egui-phosphor",
  "egui_kittest",
  "ferrous-opencc",
+ "libloading",
  "rayon",
  "rfd",
  "serde",
@@ -828,6 +829,7 @@ dependencies = [
  "sha2",
  "sys-locale",
  "ureq",
+ "windows",
  "winresource",
  "zip",
 ]

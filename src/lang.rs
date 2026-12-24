@@ -5,6 +5,7 @@
 
 use crate::model::{Aspect, Backdrop};
 use crate::speech::Spoken;
+use crate::voice::{NATURAL, Offer, Pitch, Speaker};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +23,14 @@ impl Lang {
         match self {
             Lang::English => "English",
             Lang::TraditionalChinese => "繁體中文",
+        }
+    }
+
+    /// How tags such as "zh-TW" begin.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::English => "en",
+            Lang::TraditionalChinese => "zh",
         }
     }
 
@@ -190,6 +199,42 @@ pub struct Text {
     pub change_all_subtitles: &'static str,
     pub all_subtitles: &'static str,
 
+    // Text to speech
+    pub voice: &'static str,
+    pub choose_voice: &'static str,
+    pub text_to_speech: &'static str,
+    pub text_to_speech_hint: &'static str,
+    pub type_what_to_say: &'static str,
+    pub voices_on_computer: &'static str,
+    pub voices_natural: &'static str,
+    pub voice_with_name: &'static str,
+    pub voice_with_pitch: &'static str,
+    pub woman: &'static str,
+    pub man: &'static str,
+    pub pitch_high: &'static str,
+    pub pitch_medium: &'static str,
+    pub pitch_low: &'static str,
+    pub chinese: &'static str,
+    pub chinese_taiwan: &'static str,
+    pub chinese_china: &'static str,
+    pub chinese_hong_kong: &'static str,
+    pub english: &'static str,
+    pub english_us: &'static str,
+    pub english_uk: &'static str,
+    pub voice_download: &'static str,
+    pub download: &'static str,
+    pub downloading_voices: &'static str,
+    pub speaking: &'static str,
+    pub listen: &'static str,
+    pub add_voice: &'static str,
+    pub replace_voice: &'static str,
+    pub read_aloud: &'static str,
+    pub read_all_subtitles: &'static str,
+    pub change_words: &'static str,
+    pub nothing_to_say: &'static str,
+    pub voice_failed: &'static str,
+    pub voices_added: &'static str,
+
     // Export
     pub export_title: &'static str,
     pub size_original: &'static str,
@@ -237,6 +282,47 @@ impl Text {
         spoken_name(spoken).unwrap_or(self.spoken_auto)
     }
 
+    /// How a voice is listed.
+    pub fn voice_name(&self, offer: &Offer) -> String {
+        let is_natural = matches!(offer.speaker, Speaker::Natural(_));
+        let language = match offer.language.as_str() {
+            "zh-TW" => self.chinese_taiwan,
+            "zh-CN" => self.chinese_china,
+            "zh-HK" => self.chinese_hong_kong,
+            "en-US" => self.english_us,
+            "en-GB" => self.english_uk,
+            other => match other.split('-').next() {
+                Some("zh") => self.chinese,
+                Some("en") => self.english,
+                Some("ja") => self.spoken(Spoken::Japanese),
+                Some("ko") => self.spoken(Spoken::Korean),
+                Some("es") => self.spoken(Spoken::Spanish),
+                Some("fr") => self.spoken(Spoken::French),
+                Some("de") => self.spoken(Spoken::German),
+                _ => other,
+            },
+        };
+        let pitch = NATURAL
+            .iter()
+            .find(|natural| offer.speaker == Speaker::Natural(natural.0))
+            .map_or("", |natural| match natural.3 {
+                Pitch::High => self.pitch_high,
+                Pitch::Medium => self.pitch_medium,
+                Pitch::Low => self.pitch_low,
+            });
+        let who = if offer.is_woman { self.woman } else { self.man };
+        let (pattern, who) = if is_natural {
+            (self.voice_with_pitch, who.to_owned())
+        } else {
+            (self.voice_with_name, who.to_lowercase())
+        };
+        pattern
+            .replace("{name}", &offer.name)
+            .replace("{who}", &who)
+            .replace("{pitch}", pitch)
+            .replace("{language}", language)
+    }
+
     pub fn backdrop(&self, backdrop: Backdrop) -> &'static str {
         match backdrop {
             Backdrop::Black => self.backdrop_black,
@@ -262,7 +348,7 @@ static ENGLISH: Text = Text {
     add_sound: "Music",
     undo: "Undo",
     redo: "Redo",
-    start_over: "Start over",
+    start_over: "New",
     start_over_hint: "Clears the timeline. Your own files are not touched.",
     export: "Export",
 
@@ -393,6 +479,42 @@ static ENGLISH: Text = Text {
     subtitles_failed: "The subtitles could not be made: {error}",
     change_all_subtitles: "Change all subtitles together",
     all_subtitles: "All subtitles",
+
+    voice: "Voice",
+    choose_voice: "Voice",
+    text_to_speech: "Text to speech",
+    text_to_speech_hint: "Type something and have it read aloud",
+    type_what_to_say: "Type what the voice should say",
+    voices_on_computer: "Part of Windows",
+    voices_natural: "More natural",
+    voice_with_name: "{name}, {who}, {language}",
+    voice_with_pitch: "{who}, {pitch} voice, {language}",
+    woman: "Woman",
+    man: "Man",
+    pitch_high: "high",
+    pitch_medium: "medium",
+    pitch_low: "low",
+    chinese: "Chinese",
+    chinese_taiwan: "Chinese (Taiwan)",
+    chinese_china: "Chinese (China)",
+    chinese_hong_kong: "Chinese (Hong Kong)",
+    english: "English",
+    english_us: "English (US)",
+    english_uk: "English (UK)",
+    voice_download: "The natural voices are downloaded once, {size} MB. After that they work \
+                     without internet. Your text stays on this computer.",
+    download: "Download",
+    downloading_voices: "Downloading the voices",
+    speaking: "Making the voice",
+    listen: "Listen",
+    add_voice: "Add to the movie",
+    replace_voice: "Replace",
+    read_aloud: "Read aloud",
+    read_all_subtitles: "Read all {count} subtitles, each at its own time",
+    change_words: "Change words or voice",
+    nothing_to_say: "This voice cannot read that text. Does it speak the language?",
+    voice_failed: "The voice could not be made: {error}",
+    voices_added: "{count} subtitles are read aloud now.",
 
     export_title: "Export video",
     size_original: "Original size",
@@ -567,6 +689,41 @@ static TRADITIONAL_CHINESE: Text = Text {
     subtitles_failed: "無法產生字幕：{error}",
     change_all_subtitles: "一起調整所有字幕",
     all_subtitles: "所有字幕",
+
+    voice: "語音",
+    choose_voice: "聲音",
+    text_to_speech: "文字轉語音",
+    text_to_speech_hint: "輸入文字，讓電腦唸出來",
+    type_what_to_say: "輸入要唸的內容",
+    voices_on_computer: "Windows 內建",
+    voices_natural: "更自然的聲音",
+    voice_with_name: "{name}（{who}，{language}）",
+    voice_with_pitch: "{who}，{pitch}（{language}）",
+    woman: "女聲",
+    man: "男聲",
+    pitch_high: "偏高",
+    pitch_medium: "適中",
+    pitch_low: "偏低",
+    chinese: "中文",
+    chinese_taiwan: "台灣中文",
+    chinese_china: "普通話",
+    chinese_hong_kong: "香港粵語",
+    english: "英文",
+    english_us: "美國英文",
+    english_uk: "英國英文",
+    voice_download: "自然的聲音要先下載一次，共 {size} MB，之後不用網路也能用。文字只在這台電腦上處理，不會上傳。",
+    download: "下載",
+    downloading_voices: "正在下載聲音",
+    speaking: "正在產生語音",
+    listen: "試聽",
+    add_voice: "加入影片",
+    replace_voice: "取代",
+    read_aloud: "唸出來",
+    read_all_subtitles: "唸出全部 {count} 句字幕，對準各自的時間",
+    change_words: "修改內容或聲音",
+    nothing_to_say: "這個聲音唸不出這段文字，請確認語言是否相符。",
+    voice_failed: "無法產生語音：{error}",
+    voices_added: "已經為 {count} 句字幕配上語音。",
 
     export_title: "匯出影片",
     size_original: "原始大小",

@@ -364,6 +364,21 @@ impl AudioReader {
     }
 }
 
+/// Writes sound with one channel.
+pub fn write_wav(path: &Path, samples: &[i16], rate: u32) -> io::Result<()> {
+    let size = samples.len() as u32 * 2;
+    let mut bytes = Vec::with_capacity(size as usize + 44);
+    bytes.extend(b"RIFF");
+    bytes.extend((size + 36).to_le_bytes());
+    bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    bytes.extend(rate.to_le_bytes());
+    bytes.extend((rate * 2).to_le_bytes());
+    bytes.extend(b"\x02\0\x10\0data");
+    bytes.extend(size.to_le_bytes());
+    bytes.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    std::fs::write(path, bytes)
+}
+
 /// Grabs a single frame, for scrubbing, thumbnails and still pictures.
 pub fn grab(tools: &Tools, media: &Media, time: f64, width: u32, height: u32) -> Option<Picture> {
     let spec = FrameSpec::rgba(width, height);

@@ -3,17 +3,20 @@
 use crate::export::{Export, Outcome};
 use crate::ffmpeg::Tools;
 use crate::inspector::{self, Inspector, Request};
+use crate::job::{Failure, Job, Phase};
 use crate::lang::{Lang, Text};
 use crate::model::{
     Content, Edge, History, Kind, Media, NEW_STILL, Project, TextStyle, limit_short_side,
 };
 use crate::player::Player;
 use crate::previews::Previews;
-use crate::speech::{self, Failure, Job, Line, Phase, Speech, Task};
+use crate::speech::{self, Line, Speech, Task};
 use crate::stage::{self, Stage};
 use crate::store::{Settings, Store};
 use crate::theme::{self, named};
 use crate::timeline::{self, Action, Timeline};
+use crate::voice::{Voice, Voices};
+use crate::voice_dialog::{Reply, Spoken, Target, VoiceDialog};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke,
     StrokeKind, UiBuilder, Vec2, pos2, vec2,
@@ -56,7 +59,8 @@ enum Dialog {
     ExportDone(PathBuf),
     ExportFailed(String),
     SubtitleSetup { clip: u64 },
-    Subtitling { clip: u64, job: Job },
+    Subtitling { clip: u64, job: Job<Vec<Line>> },
+    Voice(VoiceDialog),
 }
 
 struct Toast {
@@ -69,6 +73,8 @@ pub struct CutDesk {
     ctx: egui::Context,
     tools: Option<Tools>,
     speech: Option<Speech>,
+    voice_dir: Option<PathBuf>,
+    with_sound: bool,
     store: Option<Store>,
     settings: Settings,
     project: Project,
@@ -103,12 +109,17 @@ impl CutDesk {
         theme::apply(ctx);
         let settings = store.as_ref().map(Store::load_settings).unwrap_or_default();
         let project = store.as_ref().map(Store::load_project).unwrap_or_default();
+        if let Some(store) = &store {
+            store.remove_unused_voices(&project);
+        }
         let mut app = CutDesk {
             ctx: ctx.clone(),
             player: Player::new(ctx, tools.clone(), with_sound),
             previews: tools.clone().map(|t| Previews::new(ctx, t)),
             tools,
             speech: Speech::default_dir().map(Speech::new),
+            voice_dir: Voices::default_dir(),
+            with_sound,
             store,
             settings,
             project,
@@ -395,7 +406,7 @@ impl CutDesk {
             traditional: self.settings.lang == Lang::TraditionalChinese
                 || speech::prefers_traditional(),
         };
-        self.dialog = Dialog::Subtitling { clip: id, job: Job::start(speech, tools, task) };
+        self.dialog = Dialog::Subtitling { clip: id, job: speech.start(tools, task) };
     }
 
     pub fn finish_subtitles(&mut self, clip: u64, result: Result<Vec<Line>, Failure>) {
@@ -410,10 +421,94 @@ impl CutDesk {
                 let count = self.project.sister_subtitles(first).len();
                 self.notify(t.subtitles_added.replace("{count}", &count.to_string()));
             }
-            Err(Failure::Cancelled) => {}
-            Err(Failure::NoSpeech) => self.alert(t.no_speech.to_owned()),
-            Err(Failure::Download(e)) => self.alert(t.download_failed.replace("{error}", &e)),
-            Err(Failure::Other(e)) => self.alert(t.subtitles_failed.replace("{error}", &e)),
+            Err(failure) => self.report(failure, t.no_speech, t.subtitles_failed),
+        }
+    }
+
+    /// Shows why something in the background did not work out.
+    fn report(&mut self, failure: Failure, nothing: &str, other: &str) {
+        match failure {
+            Failure::Cancelled => {}
+            Failure::NoSpeech => self.alert(nothing.to_owned()),
+            Failure::Download(error) => {
+                self.alert(self.text().download_failed.replace("{error}", &error));
+            }
+            Failure::Other(error) => self.alert(other.replace("{error}", &error)),
+        }
+    }
+
+    // ---- Text to speech ----
+
+    fn open_voice(&mut self, target: Target) {
+        self.finish_change();
+        self.player.pause();
+        let Some(voices) = self.voice_dir.clone().map(Voices::new) else { return };
+        let words = |id: &u64| {
+            let clip = self.project.get(*id)?;
+            let voice = clip.voice.as_ref().map(|voice| &voice.text);
+            voice.or(clip.text().map(|style| &style.text)).cloned()
+        };
+        let (text, subtitles) = match &target {
+            Target::New => (String::new(), Vec::new()),
+            Target::Change(id) => (words(id).unwrap_or_default(), Vec::new()),
+            Target::Read(id) => {
+                let all = self.project.sister_subtitles(*id);
+                let all = all.iter().filter_map(|id| Some((*id, words(id)?))).collect();
+                (words(id).unwrap_or_default(), all)
+            }
+        };
+        let last = match &target {
+            Target::Change(id) => self.project.get(*id).and_then(|clip| clip.voice.clone()),
+            _ => None,
+        };
+        let folder = self.store.as_ref().map_or_else(std::env::temp_dir, Store::voice_folder);
+        let (sound, lang) = (self.with_sound, self.settings.lang);
+        let dialog = VoiceDialog::new(target, text, subtitles, voices, folder, sound, lang);
+        let known = last.as_ref().map(|voice| &voice.speaker).or(self.settings.speaker.as_ref());
+        self.settings.speaker = Some(dialog.first_choice(known));
+        if let Some(voice) = last {
+            self.settings.voice_speed = voice.speed;
+        }
+        self.dialog = Dialog::Voice(dialog);
+    }
+
+    fn add_voices(&mut self, spoken: Spoken) {
+        let Some(speaker) = self.settings.speaker.clone() else { return };
+        let speed = self.settings.voice_speed;
+        let mut voices = spoken.voices;
+        let count = voices.len();
+        let mut added = None;
+        match spoken.target {
+            Target::Read(_) => {
+                let voices = voices
+                    .into_iter()
+                    .filter_map(|(id, text, media)| {
+                        Some((id?, media, Voice { text, speaker: speaker.clone(), speed, reads: id }))
+                    })
+                    .collect();
+                self.edit(|p| added = p.read_aloud(voices));
+            }
+            Target::New | Target::Change(_) => {
+                let Some((_, text, media)) = voices.pop() else { return };
+                let mut voice = Voice { text, speaker, speed, reads: None };
+                if let Target::Change(id) = spoken.target {
+                    let old = self.project.get(id).and_then(|clip| clip.voice.as_ref());
+                    voice.reads = old.and_then(|voice| voice.reads);
+                    self.edit(|p| p.change_voice(id, media, voice));
+                    added = Some(id);
+                } else {
+                    let at = self.insert_time();
+                    self.edit(|p| added = Some(p.add_voice(media, at, voice)));
+                }
+            }
+        }
+        if count > 1 {
+            self.notify(self.text().voices_added.replace("{count}", &count.to_string()));
+        }
+        // Go to its beginning, so pressing play is all it takes to hear it.
+        if let Some(start) = added.and_then(|id| self.project.start_of(id)) {
+            self.selected = added;
+            self.player.seek(&self.project, start);
         }
     }
 
@@ -806,6 +901,11 @@ impl CutDesk {
             if subtitles.on_hover_text(t.make_subtitles_hint).clicked() {
                 self.open_subtitles();
             }
+            let voice = ui.button(format!("{}  {}", icon::USER_SOUND, t.voice));
+            if voice.on_hover_text(t.text_to_speech_hint).clicked() {
+                let is_text = |id: &u64| self.project.get(*id).is_some_and(|c| c.text().is_some());
+                self.open_voice(self.selected.filter(is_text).map_or(Target::New, Target::Read));
+            }
             ui.add_space(8.0);
             let undo = Button::new(icon::ARROW_U_UP_LEFT).min_size(vec2(36.0, 0.0));
             let can_undo = self.history.can_undo() || self.before_change.is_some();
@@ -882,6 +982,8 @@ impl CutDesk {
                 self.selected = Some(id);
                 self.open_subtitles();
             }
+            Some(Request::ReadAloud(id)) => self.open_voice(Target::Read(id)),
+            Some(Request::ChangeVoice(id)) => self.open_voice(Target::Change(id)),
             Some(Request::Show(id)) => self.show_clip(id),
             None => {}
         }
@@ -1076,7 +1178,8 @@ impl CutDesk {
         let mut close = false;
         let mut pick = None;
         let mut subtitle = None;
-        let mut spoken = self.settings.spoken;
+        let mut settings = self.settings.clone();
+        let mut reply = None;
         let needs_download = self.speech.as_ref().is_some_and(|s| !s.is_installed());
         let response = modal.show(ui.ctx(), |ui| {
             ui.set_width(400.0);
@@ -1102,7 +1205,7 @@ impl CutDesk {
                         }
                     }
                     ui.add_space(4.0);
-                    buttons(ui, |ui| {
+                    theme::buttons(ui, |ui| {
                         if theme::primary_button(ui, t.choose_place).clicked() {
                             pick = Some(*size);
                         }
@@ -1112,7 +1215,7 @@ impl CutDesk {
                 Dialog::Exporting(export) => {
                     ui.heading(t.exporting);
                     ui.label(RichText::new(file_name(&export.path)).color(theme::INK_SOFT));
-                    progress_bar(ui, export.progress(), |ui| {
+                    theme::progress_bar(ui, export.progress(), |ui| {
                         if let Some(seconds) = export.seconds_left() {
                             let time = theme::time_label(seconds.ceil());
                             let time = time.trim_end_matches(".0");
@@ -1120,7 +1223,7 @@ impl CutDesk {
                             ui.label(RichText::new(text).color(theme::INK_SOFT));
                         }
                     });
-                    buttons(ui, |ui| {
+                    theme::buttons(ui, |ui| {
                         if ui.button(t.cancel).clicked() {
                             export.cancel();
                         }
@@ -1130,7 +1233,7 @@ impl CutDesk {
                     ui.heading(format!("{}  {}", icon::CHECK_CIRCLE, t.export_done));
                     let place = path.to_string_lossy();
                     ui.add(egui::Label::new(RichText::new(place).color(theme::INK_SOFT)).wrap());
-                    buttons(ui, |ui| {
+                    theme::buttons(ui, |ui| {
                         if theme::primary_button(ui, t.open_video).clicked() {
                             open_file(path);
                         }
@@ -1152,22 +1255,22 @@ impl CutDesk {
                     ui.horizontal(|ui| {
                         ui.label(t.spoken_language);
                         egui::ComboBox::from_id_salt("spoken")
-                            .selected_text(t.spoken(spoken))
+                            .selected_text(t.spoken(settings.spoken))
                             .width(200.0)
                             .show_ui(ui, |ui| {
                                 for option in speech::Spoken::ALL {
-                                    ui.selectable_value(&mut spoken, option, t.spoken(option));
+                                    ui.selectable_value(&mut settings.spoken, option, t.spoken(option));
                                 }
                             });
                     });
                     if needs_download {
-                        let size = Speech::download_megabytes().to_string();
+                        let size = self.speech.as_ref().map_or(0, Speech::megabytes).to_string();
                         let note = t.first_download.replace("{size}", &size);
                         ui.add(egui::Label::new(RichText::new(note).color(theme::INK_SOFT)).wrap());
                     }
                     ui.add_space(4.0);
                     let start = if needs_download { t.download_and_start } else { t.start };
-                    buttons(ui, |ui| {
+                    theme::buttons(ui, |ui| {
                         if theme::primary_button(ui, start).clicked() {
                             subtitle = Some(*clip);
                         }
@@ -1178,33 +1281,51 @@ impl CutDesk {
                     let is_download = job.phase() == Phase::Downloading;
                     ui.heading(if is_download { t.downloading } else { t.listening });
                     // The numbers can stand still for a while.
-                    progress_bar(ui, job.progress(), |ui| {
+                    theme::progress_bar(ui, job.progress(), |ui| {
                         ui.add(egui::Spinner::new().size(16.0).color(theme::INK_SOFT));
                     });
                     // Does not wait for an answer from the internet. Dropping the job stops it.
-                    buttons(ui, |ui| close |= ui.button(t.cancel).clicked());
+                    theme::buttons(ui, |ui| close |= ui.button(t.cancel).clicked());
+                }
+                Dialog::Voice(dialog) => {
+                    let speed = &mut settings.voice_speed;
+                    if let Some(speaker) = &mut settings.speaker {
+                        reply = dialog.show(ui, speaker, speed, t);
+                    }
                 }
                 Dialog::ExportFailed(error) => {
                     ui.heading(RichText::new(t.export_failed).color(theme::ALERT));
                     egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
                         ui.add(egui::Label::new(error.as_str()).selectable(true).wrap());
                     });
-                    buttons(ui, |ui| close |= theme::primary_button(ui, t.back).clicked());
+                    theme::buttons(ui, |ui| close |= theme::primary_button(ui, t.back).clicked());
                 }
             }
         });
-        // Escape or a click outside closes everything except a running export.
-        let is_working = matches!(dialog, Dialog::Exporting(_) | Dialog::Subtitling { .. });
+        // Escape or a click outside closes everything, unless that would lose something.
+        let is_working = match &dialog {
+            Dialog::Exporting(_) | Dialog::Subtitling { .. } => true,
+            Dialog::Voice(dialog) => dialog.is_in_use(),
+            _ => false,
+        };
         close |= response.should_close() && !is_working;
+        close |= matches!(reply, Some(Reply::Close | Reply::Add(_)));
         if !close {
             self.dialog = dialog;
         }
         if let Some(size) = pick {
             self.pick_export_path(size);
         }
-        if spoken != self.settings.spoken {
-            self.settings.spoken = spoken;
+        if settings != self.settings {
+            self.settings = settings;
             self.save_settings();
+        }
+        match reply {
+            Some(Reply::Add(spoken)) => self.add_voices(spoken),
+            Some(Reply::Failed(failure)) => {
+                self.report(failure, t.nothing_to_say, t.voice_failed);
+            }
+            Some(Reply::Close) | None => {}
         }
         if let Some(clip) = subtitle {
             self.start_subtitles(clip);
@@ -1268,27 +1389,6 @@ impl eframe::App for CutDesk {
         // Stops a running export and removes its unfinished file.
         self.dialog = Dialog::None;
     }
-}
-
-/// A bar with the percentage below it, and room for more behind that.
-fn progress_bar(ui: &mut egui::Ui, progress: f32, more: impl FnOnce(&mut egui::Ui)) {
-    ui.add(
-        egui::ProgressBar::new(progress)
-            .desired_height(12.0)
-            .corner_radius(6)
-            .fill(theme::BLADE),
-    );
-    ui.horizontal(|ui| {
-        let percent = format!("{:.0}%", progress * 100.0);
-        ui.label(RichText::new(percent).font(theme::bold(15.0)).color(theme::INK));
-        more(ui);
-    });
-}
-
-/// A row of dialog buttons, the main one at the right.
-fn buttons(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    let size = vec2(ui.available_width(), 34.0);
-    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), add);
 }
 
 /// The original size, plus the common smaller ones.

@@ -4,11 +4,13 @@ mod common;
 
 use common::{folder, media, tools};
 use cutdesk::export::{Export, Outcome};
-use cutdesk::ffmpeg::Pixels;
+use cutdesk::ffmpeg::{Pixels, read_peaks, write_wav};
+use cutdesk::job::{Failure, Job, Phase};
 use cutdesk::model::{Aspect, Backdrop, Content, Edge, Fps, Kind, Project, Target, TextStyle};
 use cutdesk::player::Player;
 use cutdesk::render::{self, Scene, Studio};
-use cutdesk::speech::{Failure, Job, Line, Phase, Speech, Spoken, Task};
+use cutdesk::speech::{Speech, Spoken, Task};
+use cutdesk::voice::{self, NATURAL, Script, Speaker, Voices};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -415,13 +417,13 @@ fn export_speed() {
     }
 }
 
-fn wait_for_words(job: &Job) -> Result<Vec<Line>, Failure> {
+fn wait_for<T: Send + 'static>(job: &Job<T>) -> Result<T, Failure> {
     let start = Instant::now();
     loop {
         if let Some(outcome) = job.take_outcome() {
             return outcome;
         }
-        assert!(start.elapsed() < Duration::from_secs(300), "listening hangs");
+        assert!(start.elapsed() < Duration::from_secs(300), "the job hangs");
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -458,11 +460,11 @@ fn speech_becomes_subtitles() {
     };
 
     let started = Instant::now();
-    let job = Job::start(speech.clone(), tools(), task(Spoken::Auto));
-    let lines = wait_for_words(&job).unwrap();
+    let job = speech.start(tools(), task(Spoken::Auto));
+    let lines = wait_for(&job).unwrap();
     println!("{:.1} s of sound took {:.1} s", media.duration, started.elapsed().as_secs_f64());
     println!("{lines:#?}");
-    assert_eq!(job.phase(), Phase::Listening);
+    assert_eq!(job.phase(), Phase::Working);
     assert_eq!(lines.len(), 2);
     assert!(lines[0].text.to_lowercase().contains("kitchen"));
     assert!(lines[1].text.to_lowercase().contains("boil the water"));
@@ -470,12 +472,111 @@ fn speech_becomes_subtitles() {
     assert!(lines[0].end < 3.0 && lines[1].start > 5.5, "{lines:?}");
 
     // Stopping is quick and leaves no files behind.
-    let job = Job::start(speech, tools(), task(Spoken::English));
+    let job = speech.start(tools(), task(Spoken::English));
     std::thread::sleep(Duration::from_millis(1500));
     let stopped = Instant::now();
     job.cancel();
-    assert_eq!(wait_for_words(&job), Err(Failure::Cancelled));
+    assert_eq!(wait_for(&job), Err(Failure::Cancelled));
     assert!(stopped.elapsed() < Duration::from_secs(1));
     let left = files_in(&Speech::default_dir().unwrap());
     assert!(!left.iter().any(|name| name.starts_with("work-")), "{left:?}");
+}
+
+fn script(speaker: Speaker, texts: &[&str], speed: f32, folder: &Path) -> Script {
+    let texts = texts.iter().map(|text| text.to_string()).collect();
+    Script { texts, speaker, speed, folder: folder.to_owned() }
+}
+
+/// Needs a Windows voice for English, which every Windows has in some language.
+#[test]
+fn windows_reads_text() {
+    let offers = voice::windows_voices();
+    let Some(offer) = offers.iter().find(|offer| offer.language.starts_with("en")) else { return };
+    let dir = folder("windows-voice");
+    let voices = Voices::new(dir.join("not-installed"));
+    let texts = ["Hello there, how are you today?", "...", "Fine."];
+    let say = |speed| {
+        let job = voices.start(script(offer.speaker.clone(), &texts, speed, &dir));
+        assert_eq!(job.phase(), Phase::Working);
+        wait_for(&job).unwrap()
+    };
+    let sounds = say(1.0);
+    // Texts without words are left out, and the rest keep their places.
+    assert!(sounds[0].is_some() && sounds[1].is_none() && sounds[2].is_some());
+    let media = sounds[0].clone().unwrap();
+    assert!((1.0..4.0).contains(&media.duration), "{media:?}");
+    // What was written down about the file is what FFmpeg finds in it.
+    let found = tools().probe(&media.path).unwrap();
+    assert!((found.duration - media.duration).abs() < 0.01);
+    assert_eq!((found.kind, found.has_audio), (media.kind, media.has_audio));
+    // It is as loud as other sound, and does not begin with silence.
+    let mut loudest = 0.0f32;
+    read_peaks(&tools(), &media, |peaks| {
+        loudest = peaks.iter().fold(loudest, |a, b| a.max(*b));
+        true
+    });
+    assert!((0.7..0.95).contains(&loudest), "{loudest}");
+    let fast = say(2.0)[0].clone().unwrap();
+    assert!(fast.duration < media.duration * 0.7, "{} {}", fast.duration, media.duration);
+    let nothing = voices.start(script(offer.speaker.clone(), &["?!"], 1.0, &dir));
+    assert_eq!(wait_for(&nothing), Err(Failure::NoSpeech));
+}
+
+/// Needs a sound device. Plays silence.
+#[test]
+#[ignore]
+fn voices_can_be_played() {
+    let path = folder("play-\u{8A9E}\u{97F3}").join("silence.wav");
+    write_wav(&path, &[0; 8000], 16000).unwrap();
+    assert!(voice::play(Some(&path)));
+    assert!(voice::play(None));
+}
+
+/// Lets the natural voices speak, and writes down again what they say. Downloads the voices
+/// and the speech model if they are not there yet.
+#[test]
+#[ignore]
+fn natural_voices_can_be_understood() {
+    let dir = folder("natural-voice");
+    let voices = Voices::new(Voices::default_dir().unwrap());
+    let speech = Speech::new(Speech::default_dir().unwrap());
+    // "Today we go to Taipei, and it is eighteen degrees." Traditional characters, a number,
+    // and an English word that is in no dictionary.
+    let chinese = "\u{4ECA}\u{5929}\u{6211}\u{5011}\u{53BB}\u{53F0}\u{5317}\u{FF0C}\u{6C23}\u{6EAB}18\u{5EA6}\u{3002}\
+                   \u{6253}\u{958B}CutDesk\u{3002}";
+    let english = "Open CutDesk and press 3 buttons.";
+    for (number, language, ..) in NATURAL {
+        let is_chinese = language.starts_with("zh");
+        let text = if is_chinese { chinese } else { english };
+        let started = Instant::now();
+        let job = voices.start(script(Speaker::Natural(number), &[text], 1.0, &dir));
+        let media = wait_for(&job).unwrap().remove(0).unwrap();
+        let spent = started.elapsed().as_secs_f64();
+        let task = Task {
+            end: media.duration,
+            media: media.clone().into(),
+            start: 0.0,
+            spoken: if is_chinese { Spoken::ChineseTraditional } else { Spoken::English },
+            traditional: true,
+        };
+        let lines = wait_for(&speech.start(tools(), task)).unwrap();
+        let heard: String = lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join(" ");
+        println!("voice {number}: {:.1} s in {spent:.1} s: {heard}", media.duration);
+        let expected: &[&str] = if is_chinese {
+            &["\u{4ECA}\u{5929}\u{6211}\u{5011}\u{53BB}\u{53F0}\u{5317}", "18"]
+        } else {
+            &["and press"]
+        };
+        assert!(expected.iter().all(|part| heard.contains(part)), "{heard}");
+    }
+
+    // Stopping does not wait for the end of a long text.
+    let long = [chinese; 20].concat();
+    let job = voices.start(script(Speaker::Natural(14), &[&long], 1.0, &dir));
+    std::thread::sleep(Duration::from_millis(1500));
+    job.cancel();
+    let stopped = Instant::now();
+    assert_eq!(wait_for(&job), Err(Failure::Cancelled));
+    println!("stopped after {:.1} s", stopped.elapsed().as_secs_f64());
+    assert!(stopped.elapsed() < Duration::from_secs(12));
 }

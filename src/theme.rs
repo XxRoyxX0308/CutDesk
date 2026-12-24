@@ -1,7 +1,10 @@
 //! Colors, fonts and small drawing helpers.
 //! The look comes from a real cutting desk: a green cutting mat and a yellow knife.
 
-use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Margin, Stroke, TextStyle};
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke, TextStyle,
+    vec2,
+};
 use std::sync::Arc;
 
 pub const DESK: Color32 = Color32::from_rgb(0x1C, 0x20, 0x1E);
@@ -163,6 +166,27 @@ pub fn time_label(seconds: f64) -> String {
     let (hours, minutes) = (tenths / 36000, tenths / 600 % 60);
     let rest = format!("{:02}.{}", tenths / 10 % 60, tenths % 10);
     if hours > 0 { format!("{hours}:{minutes:02}:{rest}") } else { format!("{minutes}:{rest}") }
+}
+
+/// A bar with the percentage below it, and room for more behind that.
+pub fn progress_bar(ui: &mut egui::Ui, progress: f32, more: impl FnOnce(&mut egui::Ui)) {
+    ui.add(
+        egui::ProgressBar::new(progress)
+            .desired_height(12.0)
+            .corner_radius(6)
+            .fill(BLADE),
+    );
+    ui.horizontal(|ui| {
+        let percent = format!("{:.0}%", progress * 100.0);
+        ui.label(RichText::new(percent).font(bold(15.0)).color(INK));
+        more(ui);
+    });
+}
+
+/// A row of dialog buttons, the main one at the right.
+pub fn buttons(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    let size = vec2(ui.available_width(), 34.0);
+    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), add);
 }
 
 #[cfg(test)]

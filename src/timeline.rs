@@ -48,7 +48,7 @@ pub enum Action {
 
 /// `last_x` is the mouse position already dealt with, so that holding still causes no work.
 enum Drag {
-    Trim { original: Clip, original_start: f64, edge: Edge, press_x: f32, last_x: f32 },
+    Trim { original: Box<Clip>, original_start: f64, edge: Edge, press_x: f32, last_x: f32 },
     /// `grab` is how far inside the clip the mouse took hold.
     Move { id: u64, grab: f32 },
     Playhead { last_x: f32 },
@@ -405,7 +405,7 @@ impl Timeline {
                 && let Some(press) = ui.input(|i| i.pointer.press_origin())
             {
                 self.drag = Some(Drag::Trim {
-                    original: clip.clone(),
+                    original: Box::new(clip.clone()),
                     original_start: project.start_of(clip.id).unwrap_or(0.0),
                     edge,
                     press_x: press.x,

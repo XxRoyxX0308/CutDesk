@@ -7,6 +7,7 @@
 //! Lanes come and go by themselves. Nobody has to manage them.
 
 use crate::speech::Line;
+use crate::voice::Voice;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -264,6 +265,9 @@ pub struct Clip {
     /// Only for subtitles: the clip whose speech they show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_of: Option<u64>,
+    /// Only for sound that was made from text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<Voice>,
 }
 
 impl Clip {
@@ -285,6 +289,7 @@ impl Clip {
             blend: 0.0,
             look: Look::default(),
             subtitle_of: None,
+            voice: None,
         }
     }
 
@@ -583,6 +588,7 @@ impl Project {
     ///   over the third clip, wherever that ends up.
     /// - Subtitles follow the clip whose speech they show, on any lane. They go when the words
     ///   are cut away.
+    /// - A voice follows the text that it reads.
     ///
     /// `edited` is the clip that is being changed itself. It goes where the change puts it.
     fn change(&mut self, edited: u64, change: impl FnOnce(&mut Project)) {
@@ -614,6 +620,16 @@ impl Project {
             .flatten()
             .filter(|c| c.id != edited)
             .map(|c| (c.id, anchor(c)))
+            .collect();
+        let voices: Vec<(u64, u64, f64)> = self
+            .sound
+            .iter()
+            .flatten()
+            .filter(|c| c.id != edited)
+            .filter_map(|c| {
+                let text = c.voice.as_ref()?.reads?;
+                Some((c.id, text, c.at - self.start_of(text)?))
+            })
             .collect();
         change(self);
 
@@ -659,6 +675,14 @@ impl Project {
         }
         for lane in &mut self.over {
             lane.retain(|c| !gone.contains(&c.id));
+        }
+        for (id, text, distance) in voices {
+            let at = self.start_of(text).map(|start| (start + distance).max(0.0));
+            if let (Some(at), Some(clip)) = (at, self.get_mut(id))
+                && (at - clip.at).abs() > EPSILON
+            {
+                clip.at = at;
+            }
         }
         settle(&mut self.over);
         settle(&mut self.sound);
@@ -722,6 +746,9 @@ impl Project {
         copy.id = self.next_id();
         copy.at = copy.until();
         copy.subtitle_of = None;
+        if let Some(voice) = &mut copy.voice {
+            voice.reads = None;
+        }
         let new_id = copy.id;
         match lane {
             Lane::Main => self.change(new_id, |p| p.main.insert(index + 1, copy)),
@@ -876,6 +903,59 @@ impl Project {
         }
     }
 
+    /// Adds text that was read aloud.
+    pub fn add_voice(&mut self, media: Media, at: f64, voice: Voice) -> u64 {
+        let id = self.add_sound(media, at);
+        if let Some(clip) = self.get_mut(id) {
+            clip.voice = Some(voice);
+        }
+        id
+    }
+
+    /// Replaces what a sound says. Its place, volume and speed stay.
+    pub fn change_voice(&mut self, id: u64, media: Media, voice: Voice) {
+        self.change(id, |p| {
+            if let Some(clip) = p.get_mut(id) {
+                (clip.start, clip.end) = (0.0, media.duration);
+                clip.content = Content::Media(Arc::new(media));
+                clip.voice = Some(voice);
+            }
+        });
+    }
+
+    /// Adds the voices for text clips, each at the time of its text, and returns the id of the
+    /// first one. Voices that read the same clips before are replaced. A voice that takes longer
+    /// than there is time until the next one speaks faster, and if that is not enough, the next
+    /// one waits.
+    pub fn read_aloud(&mut self, spoken: Vec<(u64, Media, Voice)>) -> Option<u64> {
+        const FASTEST: f64 = 1.4;
+        for lane in &mut self.sound {
+            let reads = |c: &Clip| c.voice.as_ref().and_then(|voice| voice.reads);
+            lane.retain(|c| !spoken.iter().any(|(id, ..)| reads(c) == Some(*id)));
+        }
+        settle(&mut self.sound);
+        let mut spoken: Vec<(f64, Media, Voice)> = spoken
+            .into_iter()
+            .filter_map(|(id, media, voice)| Some((self.start_of(id)?, media, voice)))
+            .collect();
+        spoken.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let starts: Vec<f64> = spoken.iter().map(|text| text.0).collect();
+        let mut first = None;
+        let mut free = 0.0;
+        for (i, (start, media, voice)) in spoken.into_iter().enumerate() {
+            let at = start.max(free);
+            let room = starts.get(i + 1).map_or(f64::MAX, |next| next - at);
+            let hurry = (media.duration / room.max(0.01)).clamp(1.0, FASTEST);
+            let id = self.add_voice(media, at, voice);
+            if let Some(clip) = self.get_mut(id) {
+                clip.speed = (hurry * 100.0).ceil() / 100.0;
+                free = clip.until();
+            }
+            first = first.or(Some(id));
+        }
+        first
+    }
+
     /// Moves a video's sound to its own lane, so both can be changed separately.
     pub fn separate_sound(&mut self, id: u64) -> Option<u64> {
         let at = self.start_of(id)?;
@@ -1014,6 +1094,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::voice::Speaker;
 
     fn media(duration: f64, width: u32, height: u32) -> Media {
         Media {
@@ -1047,6 +1128,78 @@ mod tests {
 
     fn close(a: f64, b: f64) {
         assert!((a - b).abs() < 1e-6, "{a} is not {b}");
+    }
+
+    fn sound(duration: f64) -> Media {
+        Media { kind: Kind::Sound, ..media(duration, 0, 0) }
+    }
+
+    fn voice(text: &str, reads: Option<u64>) -> Voice {
+        Voice { text: text.to_owned(), speaker: Speaker::Natural(1), speed: 1.0, reads }
+    }
+
+    #[test]
+    fn voices_read_texts_at_their_time() {
+        let mut p = project(&[10.0]);
+        let title = |p: &mut Project, at: f64| {
+            let id = p.add_over(Content::Text(TextStyle::new("Hi")), at);
+            p.get_mut(id).unwrap().end = 1.0;
+            id
+        };
+        let texts = [title(&mut p, 1.0), title(&mut p, 3.0), title(&mut p, 5.0)];
+        let spoken = |lengths: [f64; 3]| -> Vec<(u64, Media, Voice)> {
+            let both = texts.iter().zip(lengths);
+            both.map(|(&id, len)| (id, sound(len), voice("Hi", Some(id)))).collect()
+        };
+        let first = p.read_aloud(spoken([1.5, 2.4, 1.0]));
+        let found = |p: &Project| -> Vec<(f64, f64)> {
+            p.sound.iter().flatten().map(|c| (c.at, c.speed)).collect()
+        };
+        assert_eq!(p.sound[0][0].id, first.unwrap());
+        // The second one is a bit too long, so it speaks faster.
+        assert_eq!(found(&p), [(1.0, 1.0), (3.0, 1.2), (5.0, 1.0)]);
+        // Much too long: as fast as is still pleasant, and the next one waits. Doing it again
+        // replaces the voices.
+        p.read_aloud(spoken([1.5, 4.2, 1.0]));
+        let voices = found(&p);
+        assert_eq!(p.sound.len(), 1);
+        assert_eq!(voices[..2], [(1.0, 1.0), (3.0, 1.4)]);
+        assert!((voices[2].0 - 6.0).abs() < 1e-6, "{voices:?}");
+    }
+
+    #[test]
+    fn voices_follow_their_text() {
+        let mut p = project(&[4.0, 6.0]);
+        let text = p.add_over(Content::Text(TextStyle::new("Hi")), 5.0);
+        let read = p.add_voice(sound(1.0), 5.0, voice("Hi", Some(text)));
+        let free = p.add_voice(sound(1.0), 7.0, voice("Free", None));
+        // The text follows the clip below it, and the voice follows the text.
+        let first = p.main[0].id;
+        p.remove(first);
+        let at = |p: &Project, id| p.start_of(id).unwrap();
+        assert_eq!((at(&p, text), at(&p, read), at(&p, free)), (1.0, 1.0, 7.0));
+        p.move_clip(text, Target::Over { lane: 0, at: 2.5 });
+        assert_eq!(at(&p, read), 2.5);
+        // The voice can be moved by itself, and stays when the text goes.
+        p.move_clip(read, Target::Sound { lane: 0, at: 3.0 });
+        assert_eq!((at(&p, text), at(&p, read)), (2.5, 3.0));
+        p.remove(text);
+        assert_eq!(at(&p, read), 3.0);
+    }
+
+    #[test]
+    fn other_words_keep_their_place() {
+        let mut p = project(&[10.0]);
+        let id = p.add_voice(sound(2.0), 1.0, voice("Old", None));
+        p.get_mut(id).unwrap().volume = 0.5;
+        let copy = p.duplicate(id).unwrap();
+        p.change_voice(id, sound(4.0), voice("New", None));
+        let clip = p.get(id).unwrap();
+        assert_eq!((clip.at, clip.len(), clip.volume), (1.0, 4.0, 0.5));
+        assert_eq!(clip.voice.as_ref().unwrap().text, "New");
+        // It got longer, so the copy behind it made room on another lane.
+        assert_eq!(p.sound.len(), 2);
+        assert_eq!(p.get(copy).unwrap().at, 3.0);
     }
 
     #[test]

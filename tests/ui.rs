@@ -5,9 +5,10 @@ mod common;
 
 use common::{folder, media, tools};
 use cutdesk::app::{CutDesk, Place};
+use cutdesk::job::Failure;
 use cutdesk::lang::Lang;
 use cutdesk::model::{Backdrop, Clip, Project};
-use cutdesk::speech::{Failure, Line};
+use cutdesk::speech::Line;
 use cutdesk::store::Store;
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Role, Vec2, pos2, vec2};
 use egui_kittest::Harness;
@@ -124,7 +125,10 @@ impl Window {
 
     /// Clicks into a number, types a new one and confirms it.
     fn type_number(&mut self, name: &str, number: &str) {
-        let field = self.harness.get_by_role_and_label(Role::SpinButton, name).rect().center();
+        // Behind an open window, the panel at the right can have a number with the same name.
+        let fields = self.harness.get_all_by_role_and_label(Role::SpinButton, name);
+        let fields = fields.map(|field| field.rect().center());
+        let field = fields.min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
         self.click_at(field);
         self.harness.event(Event::Text(number.to_owned()));
         self.harness.step();
@@ -591,4 +595,143 @@ fn bad_and_missing_files() {
 fn without_ffmpeg() {
     let w = Window::open_in(folder("no-ffmpeg"), false);
     w.harness.get_by_label_contains("One more thing to install");
+}
+
+/// Runs until something in the background is done.
+#[track_caller]
+fn wait_until(w: &mut Window, is_done: impl Fn(&Project) -> bool) {
+    let start = Instant::now();
+    while !is_done(w.project()) {
+        w.harness.step();
+        if start.elapsed() > Duration::from_secs(20) {
+            w.shot("99-stuck");
+            panic!("nothing happens");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    w.harness.run_steps(3);
+}
+
+fn voice_files(w: &Window) -> usize {
+    std::fs::read_dir(w.dir.join("voices")).map_or(0, Iterator::count)
+}
+
+/// Uses the English voice that comes with Windows, so nothing is downloaded.
+#[test]
+fn text_to_speech() {
+    if !cutdesk::voice::windows_voices().iter().any(|offer| offer.language.starts_with("en")) {
+        return;
+    }
+    let m = media();
+    let mut w = Window::with_clips("voice", &[&m.wide]);
+    let at = w.at(1.5);
+    w.click_at(at);
+    let at = w.position();
+    w.click("Voice");
+    w.shot("17-voice");
+    w.harness.event(Event::Text("Welcome to my kitchen.".to_owned()));
+    w.harness.run_steps(2);
+    // Listening makes a sound, but does not add it yet.
+    w.click("Listen");
+    let start = Instant::now();
+    while w.harness.query_by_label_contains("Listen").is_none() {
+        assert!(start.elapsed() < Duration::from_secs(20), "it never gets ready");
+        w.harness.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(w.project().sound.is_empty());
+    assert_eq!(voice_files(&w), 1);
+    w.click("Add to the movie");
+    wait_until(&mut w, |p| !p.sound.is_empty());
+    let clip = w.selected();
+    assert_eq!(clip.voice.as_ref().unwrap().text, "Welcome to my kitchen.");
+    assert_eq!(clip.at, at);
+    assert!((0.8..3.0).contains(&clip.len()), "{}", clip.len());
+    w.shot("18-voice-added");
+
+    // Other words, twice as fast, in the same place.
+    w.click("Change words or voice");
+    w.harness.event(Event::Text(" Come in and sit down!".to_owned()));
+    w.type_number("Speed", "2");
+    w.click("Replace");
+    let old = clip.media().unwrap().path.clone();
+    wait_until(&mut w, |p| p.sound[0][0].media().unwrap().path != old);
+    let voice = w.selected().voice.unwrap();
+    assert_eq!(voice.text, "Welcome to my kitchen. Come in and sit down!");
+    assert_eq!((voice.speed, w.selected().at), (2.0, at));
+    w.key(Modifiers::COMMAND, Key::Z);
+    assert_eq!(w.selected(), clip);
+
+    // What was typed is not lost by a click beside the window.
+    w.click("Voice");
+    w.harness.event(Event::Text("Hello".to_owned()));
+    w.harness.run_steps(2);
+    w.click_at(pos2(20.0, 300.0));
+    w.harness.get_by_label_contains("Add to the movie");
+    w.click("Cancel");
+    assert!(w.harness.query_by_label_contains("Add to the movie").is_none());
+
+    // The next time, the voice is still there, and the ones that are not used are gone.
+    assert_eq!(voice_files(&w), 3);
+    let dir = w.dir.clone();
+    drop(w);
+    let mut w = Window::open_in(dir, true);
+    assert_eq!(voice_files(&w), 1);
+    assert_eq!(w.project().sound[0][0].media().unwrap().path, old);
+    assert!(old.is_file());
+}
+
+#[test]
+fn subtitles_are_read_aloud() {
+    if !cutdesk::voice::windows_voices().iter().any(|offer| offer.language.starts_with("en")) {
+        return;
+    }
+    let m = media();
+    let mut w = Window::with_clips("read-aloud", &[&m.wide]);
+    let speaker = w.project().main[0].id;
+    let line = |start: f64, end: f64, text: &str| Line { start, end, text: text.to_owned() };
+    let lines =
+        [line(0.5, 2.0, "Welcome back."), line(2.5, 3.5, "Cook with me."), line(4.0, 5.0, "Enjoy!")];
+    w.app().finish_subtitles(speaker, Ok(lines.to_vec()));
+    w.harness.run_steps(3);
+    w.click("Read aloud");
+    w.harness.get_by_label_contains("Read all 3 subtitles");
+    w.shot("19-read-aloud");
+    w.click("Add to the movie");
+    wait_until(&mut w, |p| !p.sound.is_empty());
+    let found: Vec<(f64, String)> = w.project().sound[0]
+        .iter()
+        .map(|c| (c.at, c.voice.as_ref().unwrap().text.clone()))
+        .collect();
+    let expected = [(0.5, "Welcome back."), (2.5, "Cook with me."), (4.0, "Enjoy!")];
+    assert_eq!(found, expected.map(|(at, text)| (at, text.to_owned())));
+    w.shot("20-read-aloud-done");
+}
+
+#[test]
+fn text_to_speech_in_chinese() {
+    let m = media();
+    let mut w = Window::with_clips("voice-chinese", &[&m.wide]);
+    w.app().set_language(Lang::TraditionalChinese);
+    w.harness.run_steps(2);
+    let t = Lang::TraditionalChinese.text();
+    w.click(t.voice);
+    w.harness.event(Event::Text("\u{5927}\u{5BB6}\u{597D}".to_owned()));
+    w.harness.run_steps(2);
+    // The language menu at the top is one as well.
+    let lists = w.harness.get_all_by_role(Role::ComboBox).map(|list| list.rect().center());
+    let list = lists.max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+    w.click_at(list);
+    w.harness.run_steps(3);
+    w.shot("21-voices-chinese");
+    // Every natural voice is listed, and choosing one that is not there yet offers to load it.
+    let natural = cutdesk::voice::natural_voices();
+    let one = t.voice_name(&natural[0]);
+    for offer in &natural {
+        w.harness.get_by_label(&t.voice_name(offer));
+    }
+    let one = w.harness.get_by_label(&one).rect().center();
+    w.click_at(one);
+    w.harness.run_steps(3);
+    w.shot("22-natural-voice-chinese");
 }
