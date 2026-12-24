@@ -2,13 +2,14 @@
 
 use crate::export::{Export, Outcome};
 use crate::ffmpeg::Tools;
-use crate::inspector::{self, Inspector};
+use crate::inspector::{self, Inspector, Request};
 use crate::lang::{Lang, Text};
 use crate::model::{
     Content, Edge, History, Kind, Media, NEW_STILL, Project, TextStyle, limit_short_side,
 };
 use crate::player::Player;
 use crate::previews::Previews;
+use crate::speech::{self, Failure, Job, Line, Phase, Speech, Task};
 use crate::stage::{self, Stage};
 use crate::store::{Settings, Store};
 use crate::theme::{self, named};
@@ -54,6 +55,8 @@ enum Dialog {
     Exporting(Export),
     ExportDone(PathBuf),
     ExportFailed(String),
+    SubtitleSetup { clip: u64 },
+    Subtitling { clip: u64, job: Job },
 }
 
 struct Toast {
@@ -65,6 +68,7 @@ struct Toast {
 pub struct CutDesk {
     ctx: egui::Context,
     tools: Option<Tools>,
+    speech: Option<Speech>,
     store: Option<Store>,
     settings: Settings,
     project: Project,
@@ -104,6 +108,7 @@ impl CutDesk {
             player: Player::new(ctx, tools.clone(), with_sound),
             previews: tools.clone().map(|t| Previews::new(ctx, t)),
             tools,
+            speech: Speech::default_dir().map(Speech::new),
             store,
             settings,
             project,
@@ -157,6 +162,10 @@ impl CutDesk {
 
     pub fn set_language(&mut self, lang: Lang) {
         self.settings.lang = lang;
+        self.save_settings();
+    }
+
+    fn save_settings(&self) {
         if let Some(store) = &self.store {
             let _ = store.save_settings(&self.settings);
         }
@@ -356,6 +365,64 @@ impl CutDesk {
 
     fn frame_rate(clip: &crate::model::Clip) -> f64 {
         clip.media().map_or(30.0, |m| m.fps.value())
+    }
+
+    // ---- Subtitles ----
+
+    /// Asks for the language, for the selected clip or else the main clip at the playhead.
+    fn open_subtitles(&mut self) {
+        let here = self.project.main_at(self.player.position()).map(|(i, _)| self.project.main[i].id);
+        let has_sound = |id: &u64| self.project.get(*id).is_some_and(|c| c.has_sound());
+        let Some(clip) = self.selected.or(here).filter(has_sound) else {
+            self.alert(self.text().subtitles_need_sound.to_owned());
+            return;
+        };
+        self.finish_change();
+        self.player.pause();
+        self.selected = Some(clip);
+        self.dialog = Dialog::SubtitleSetup { clip };
+    }
+
+    fn start_subtitles(&mut self, id: u64) {
+        let (Some(speech), Some(tools)) = (self.speech.clone(), self.tools.clone()) else { return };
+        let Some(clip) = self.project.get(id) else { return };
+        let Some(media) = clip.media().cloned() else { return };
+        let task = Task {
+            media,
+            start: clip.start,
+            end: clip.end,
+            spoken: self.settings.spoken,
+            traditional: self.settings.lang == Lang::TraditionalChinese
+                || speech::prefers_traditional(),
+        };
+        self.dialog = Dialog::Subtitling { clip: id, job: Job::start(speech, tools, task) };
+    }
+
+    pub fn finish_subtitles(&mut self, clip: u64, result: Result<Vec<Line>, Failure>) {
+        let t = self.text();
+        match result {
+            Ok(lines) => {
+                let mut first = None;
+                self.edit(|p| first = p.add_subtitles(clip, &lines));
+                let Some(first) = first else { return };
+                self.inspector.show_text();
+                self.show_clip(first);
+                let count = self.project.sister_subtitles(first).len();
+                self.notify(t.subtitles_added.replace("{count}", &count.to_string()));
+            }
+            Err(Failure::Cancelled) => {}
+            Err(Failure::NoSpeech) => self.alert(t.no_speech.to_owned()),
+            Err(Failure::Download(e)) => self.alert(t.download_failed.replace("{error}", &e)),
+            Err(Failure::Other(e)) => self.alert(t.subtitles_failed.replace("{error}", &e)),
+        }
+    }
+
+    /// Selects a clip and moves the playhead to it.
+    fn show_clip(&mut self, id: u64) {
+        self.selected = Some(id);
+        if let (Some(start), Some(clip)) = (self.project.start_of(id), self.project.get(id)) {
+            self.player.seek(&self.project, start + (clip.len() / 2.0).min(0.2));
+        }
     }
 
     // ---- Files ----
@@ -735,6 +802,10 @@ impl CutDesk {
             if ui.button(format!("{}  {}", icon::MUSIC_NOTES, t.add_sound)).clicked() {
                 self.pick_files(Place::Sound);
             }
+            let subtitles = ui.button(format!("{}  {}", icon::SUBTITLES, t.subtitles));
+            if subtitles.on_hover_text(t.make_subtitles_hint).clicked() {
+                self.open_subtitles();
+            }
             ui.add_space(8.0);
             let undo = Button::new(icon::ARROW_U_UP_LEFT).min_size(vec2(36.0, 0.0));
             let can_undo = self.history.can_undo() || self.before_change.is_some();
@@ -791,6 +862,7 @@ impl CutDesk {
                     if let Some(clip) = self.project.get_mut(id) {
                         clip.look = look;
                     }
+                    self.share_subtitle_look(id);
                     self.note_change(before);
                 }
             }
@@ -800,8 +872,25 @@ impl CutDesk {
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let before = self.project.clone();
         let t = self.text();
-        self.inspector.show(ui, &mut self.project, &mut self.selected, t);
+        let request = self.inspector.show(ui, &mut self.project, &mut self.selected, t);
+        if let Some(id) = self.selected.filter(|_| before != self.project) {
+            self.share_subtitle_look(id);
+        }
         self.note_change(before);
+        match request {
+            Some(Request::MakeSubtitles(id)) => {
+                self.selected = Some(id);
+                self.open_subtitles();
+            }
+            Some(Request::Show(id)) => self.show_clip(id),
+            None => {}
+        }
+    }
+
+    fn share_subtitle_look(&mut self, id: u64) {
+        if self.project.get(id).is_some_and(|c| self.inspector.changes_all_subtitles(c)) {
+            self.project.share_subtitle_look(id);
+        }
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
@@ -809,13 +898,14 @@ impl CutDesk {
         let mut part = |rect: Rect, layout: Layout| {
             ui.new_child(UiBuilder::new().max_rect(rect).layout(layout))
         };
-        let middle = Rect::from_center_size(bar.center(), vec2(250.0, bar.height()));
-        let left = Rect::from_min_max(bar.min, pos2(middle.left(), bar.bottom()));
-        let right = Rect::from_min_max(pos2(middle.right(), bar.top()), bar.max);
-        let mut left = part(left, Layout::left_to_right(Align::Center));
+        let mut left = part(bar, Layout::left_to_right(Align::Center));
+        self.clip_controls(&mut left);
+        // In the middle, unless the window is too narrow for that.
+        let start = (bar.center().x - 107.0).max(left.min_rect().right() + 16.0);
+        let middle = Rect::from_min_size(pos2(start, bar.top()), vec2(232.0, bar.height()));
+        let right = bar.with_min_x(middle.right());
         let mut middle = part(middle, Layout::left_to_right(Align::Center));
         let mut right = part(right, Layout::right_to_left(Align::Center));
-        self.clip_controls(&mut left);
         self.play_controls(&mut middle);
         self.zoom_controls(&mut right);
     }
@@ -854,7 +944,6 @@ impl CutDesk {
 
     fn play_controls(&mut self, ui: &mut egui::Ui) {
         let t = self.text();
-        ui.add_space(18.0);
         let to_start = ui.button(RichText::new(icon::SKIP_BACK).size(17.0));
         if named(to_start, t.to_start, &format!("{}  (Home)", t.to_start)).clicked() {
             self.player.seek(&self.project, 0.0);
@@ -960,6 +1049,16 @@ impl CutDesk {
                 None => ui.ctx().request_repaint_after(Duration::from_millis(100)),
             }
         }
+        if let Dialog::Subtitling { clip, job } = &self.dialog {
+            match job.take_outcome() {
+                Some(result) => {
+                    let clip = *clip;
+                    self.dialog = Dialog::None;
+                    self.finish_subtitles(clip, result);
+                }
+                None => ui.ctx().request_repaint_after(Duration::from_millis(100)),
+            }
+        }
         if matches!(self.dialog, Dialog::None) {
             return;
         }
@@ -976,6 +1075,9 @@ impl CutDesk {
         let mut dialog = std::mem::replace(&mut self.dialog, Dialog::None);
         let mut close = false;
         let mut pick = None;
+        let mut subtitle = None;
+        let mut spoken = self.settings.spoken;
+        let needs_download = self.speech.as_ref().is_some_and(|s| !s.is_installed());
         let response = modal.show(ui.ctx(), |ui| {
             ui.set_width(400.0);
             ui.spacing_mut().item_spacing.y = 12.0;
@@ -1010,16 +1112,7 @@ impl CutDesk {
                 Dialog::Exporting(export) => {
                     ui.heading(t.exporting);
                     ui.label(RichText::new(file_name(&export.path)).color(theme::INK_SOFT));
-                    let progress = export.progress();
-                    ui.add(
-                        egui::ProgressBar::new(progress)
-                            .desired_height(12.0)
-                            .corner_radius(6)
-                            .fill(theme::BLADE),
-                    );
-                    ui.horizontal(|ui| {
-                        let percent = format!("{:.0}%", progress * 100.0);
-                        ui.label(RichText::new(percent).font(theme::bold(15.0)).color(theme::INK));
+                    progress_bar(ui, export.progress(), |ui| {
                         if let Some(seconds) = export.seconds_left() {
                             let time = theme::time_label(seconds.ceil());
                             let time = time.trim_end_matches(".0");
@@ -1047,6 +1140,50 @@ impl CutDesk {
                         close |= ui.button(t.close).clicked();
                     });
                 }
+                Dialog::SubtitleSetup { clip } => {
+                    ui.heading(t.make_subtitles);
+                    if let Some(clip) = self.project.get(*clip) {
+                        let source = t
+                            .subtitles_from
+                            .replace("{name}", &inspector::describe(clip).1)
+                            .replace("{time}", &theme::time_label(clip.len()));
+                        ui.label(RichText::new(source).color(theme::INK_SOFT));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(t.spoken_language);
+                        egui::ComboBox::from_id_salt("spoken")
+                            .selected_text(t.spoken(spoken))
+                            .width(200.0)
+                            .show_ui(ui, |ui| {
+                                for option in speech::Spoken::ALL {
+                                    ui.selectable_value(&mut spoken, option, t.spoken(option));
+                                }
+                            });
+                    });
+                    if needs_download {
+                        let size = Speech::download_megabytes().to_string();
+                        let note = t.first_download.replace("{size}", &size);
+                        ui.add(egui::Label::new(RichText::new(note).color(theme::INK_SOFT)).wrap());
+                    }
+                    ui.add_space(4.0);
+                    let start = if needs_download { t.download_and_start } else { t.start };
+                    buttons(ui, |ui| {
+                        if theme::primary_button(ui, start).clicked() {
+                            subtitle = Some(*clip);
+                        }
+                        close |= ui.button(t.cancel).clicked();
+                    });
+                }
+                Dialog::Subtitling { job, .. } => {
+                    let is_download = job.phase() == Phase::Downloading;
+                    ui.heading(if is_download { t.downloading } else { t.listening });
+                    // The numbers can stand still for a while.
+                    progress_bar(ui, job.progress(), |ui| {
+                        ui.add(egui::Spinner::new().size(16.0).color(theme::INK_SOFT));
+                    });
+                    // Does not wait for an answer from the internet. Dropping the job stops it.
+                    buttons(ui, |ui| close |= ui.button(t.cancel).clicked());
+                }
                 Dialog::ExportFailed(error) => {
                     ui.heading(RichText::new(t.export_failed).color(theme::ALERT));
                     egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
@@ -1057,12 +1194,20 @@ impl CutDesk {
             }
         });
         // Escape or a click outside closes everything except a running export.
-        close |= response.should_close() && !matches!(dialog, Dialog::Exporting(_));
+        let is_working = matches!(dialog, Dialog::Exporting(_) | Dialog::Subtitling { .. });
+        close |= response.should_close() && !is_working;
         if !close {
             self.dialog = dialog;
         }
         if let Some(size) = pick {
             self.pick_export_path(size);
+        }
+        if spoken != self.settings.spoken {
+            self.settings.spoken = spoken;
+            self.save_settings();
+        }
+        if let Some(clip) = subtitle {
+            self.start_subtitles(clip);
         }
     }
 
@@ -1123,6 +1268,21 @@ impl eframe::App for CutDesk {
         // Stops a running export and removes its unfinished file.
         self.dialog = Dialog::None;
     }
+}
+
+/// A bar with the percentage below it, and room for more behind that.
+fn progress_bar(ui: &mut egui::Ui, progress: f32, more: impl FnOnce(&mut egui::Ui)) {
+    ui.add(
+        egui::ProgressBar::new(progress)
+            .desired_height(12.0)
+            .corner_radius(6)
+            .fill(theme::BLADE),
+    );
+    ui.horizontal(|ui| {
+        let percent = format!("{:.0}%", progress * 100.0);
+        ui.label(RichText::new(percent).font(theme::bold(15.0)).color(theme::INK));
+        more(ui);
+    });
 }
 
 /// A row of dialog buttons, the main one at the right.

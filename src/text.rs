@@ -11,11 +11,11 @@ const LINE: f32 = 1.3;
 const BASELINE: f32 = 0.98;
 const OUTLINE: f32 = 0.055;
 
-/// Fonts to try in order for each letter: Latin, Chinese, emoji, symbols.
+/// Fonts to try in order for each letter: Latin, Chinese, Japanese, Korean, emoji, symbols.
 fn fonts(bold: bool) -> &'static [FontVec] {
     static REGULAR: OnceLock<Vec<FontVec>> = OnceLock::new();
     static BOLD: OnceLock<Vec<FontVec>> = OnceLock::new();
-    let load = |files: [&str; 4]| {
+    let load = |files: [&str; 6]| {
         let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
         let folder = std::path::Path::new(&windows).join("Fonts");
         files
@@ -27,9 +27,23 @@ fn fonts(bold: bool) -> &'static [FontVec] {
             .collect()
     };
     if bold {
-        BOLD.get_or_init(|| load(["segoeuib.ttf", "msjhbd.ttc", "seguiemj.ttf", "seguisym.ttf"]))
+        BOLD.get_or_init(|| load([
+                "segoeuib.ttf",
+                "msjhbd.ttc",
+                "YuGothB.ttc",
+                "malgunbd.ttf",
+                "seguiemj.ttf",
+                "seguisym.ttf",
+            ]))
     } else {
-        REGULAR.get_or_init(|| load(["segoeui.ttf", "msjh.ttc", "seguiemj.ttf", "seguisym.ttf"]))
+        REGULAR.get_or_init(|| load([
+                "segoeui.ttf",
+                "msjh.ttc",
+                "YuGothR.ttc",
+                "malgun.ttf",
+                "seguiemj.ttf",
+                "seguisym.ttf",
+            ]))
     }
 }
 

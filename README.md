@@ -13,7 +13,9 @@ at the top.
   side, stacked, or four at once
 - Move, resize and turn any clip right in the picture, with snapping
 - Crop, mirror, opacity, brightness, contrast and saturation
+- Type any number exactly, or use its slider
 - Text with outline or box
+- Subtitles made from speech, in Chinese, English, Japanese and other languages
 - Music on its own lanes, mixed with the sound of the videos
 - Speed from 0.25x to 4x, without changing the pitch
 - Fades, and dissolves from one clip into the next
@@ -34,7 +36,9 @@ The movie ends with the picture, so long music is cut off.
 | Show a clip on top of another | Drag it up from the main lane, or use "On top" |
 | Move, resize or turn a clip | Click it in the picture and drag it or its handles |
 | Change everything else | Click a clip and use the panel on the right |
+| Set an exact number | Click the number beside a slider, type, and press `Enter` |
 | Add text | `T` |
+| Make subtitles | Click a clip with speech, then "Subtitles" |
 | Play or pause | `Space` |
 | Cut at the playhead | `S` |
 | Copy the selected clip | `Ctrl+D` |
@@ -49,6 +53,19 @@ The movie ends with the picture, so long music is cut off.
 
 Work is saved by itself in `%APPDATA%\CutDesk` and comes back the next time the
 app opens. CutDesk never changes the original files.
+
+## Subtitles
+
+CutDesk listens to the selected clip and puts every line where it is said. To use
+only a part of a clip, cut it first. Correct the words in the list on the right.
+Style, size and place change for all subtitles together, unless you turn that off.
+Subtitles follow their clip when it is moved, cut or sped up. Making them again
+replaces them.
+
+The first time, CutDesk downloads [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
+and a speech model to `%LOCALAPPDATA%\CutDesk\speech`, 584 MB in total. After that
+it works without internet, and the sound never leaves the computer. Delete that
+folder to get the space back.
 
 ## Building
 
@@ -67,7 +84,8 @@ To run on a computer without FFmpeg installed, put `ffmpeg.exe` and
 
 The tests make their own small videos with FFmpeg and drive the real window
 contents off screen. Set `CUTDESK_SHOTS` to an existing folder to save
-screenshots. The tests for the sound device and for speed run only when asked for:
+screenshots. The tests for the sound device, speed and speech run only when asked
+for. The one for speech downloads the speech model:
 
     cargo test --release --test engine -- --ignored --nocapture --test-threads=1
 
@@ -83,6 +101,7 @@ screenshots. The tests for the sound device and for speed run only when asked fo
 | `player.rs` | Preview, kept in time by the sound card |
 | `export.rs` | Writing the MP4 |
 | `previews.rs` | Thumbnails and waveforms |
+| `speech.rs` | Speech to subtitles |
 | `app.rs` | The window |
 | `stage.rs` | The picture, with its handles |
 | `inspector.rs` | The panel on the right |

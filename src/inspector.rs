@@ -3,7 +3,7 @@
 
 use crate::lang::Text;
 use crate::model::{
-    Aspect, Backdrop, Backing, Clip, Edge, Kind, Lane, Look, Project, SCALE, Target,
+    Aspect, Backdrop, Backing, Clip, Content, Edge, Kind, Lane, Look, Project, SCALE, Target,
 };
 use crate::stage::wrap_degrees;
 use crate::theme;
@@ -28,6 +28,15 @@ pub struct Inspector {
     tab: Tab,
     /// Put the cursor into the text box as soon as it is shown.
     start_typing: bool,
+    /// Changes to one subtitle do not go to the others of the same clip.
+    only_this_subtitle: bool,
+}
+
+/// Things the panel cannot do by itself.
+pub enum Request {
+    MakeSubtitles(u64),
+    /// Select a clip and go there.
+    Show(u64),
 }
 
 impl Inspector {
@@ -37,11 +46,26 @@ impl Inspector {
         self.start_typing = true;
     }
 
-    pub fn show(&mut self, ui: &mut Ui, project: &mut Project, selected: &mut Option<u64>, t: &Text) {
+    pub fn show_text(&mut self) {
+        self.tab = Tab::Text;
+    }
+
+    /// Whether a new look for this clip is meant for all subtitles of the same speech.
+    pub fn changes_all_subtitles(&self, clip: &Clip) -> bool {
+        clip.subtitle_of.is_some() && !self.only_this_subtitle
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        project: &mut Project,
+        selected: &mut Option<u64>,
+        t: &Text,
+    ) -> Option<Request> {
         ui.spacing_mut().item_spacing = vec2(8.0, 9.0);
         let Some(id) = selected.filter(|&id| project.get(id).is_some()) else {
             movie(ui, project, t);
-            return;
+            return None;
         };
         ui.horizontal(|ui| {
             let back = ui.button(icon::CARET_LEFT);
@@ -55,7 +79,8 @@ impl Inspector {
             }
         });
 
-        let Some(clip) = project.get(id) else { return };
+        let clip = project.get(id)?;
+        let is_subtitle = clip.subtitle_of.is_some();
         let mut tabs = Vec::new();
         if clip.text().is_some() {
             tabs.push((Tab::Text, t.tab_text));
@@ -73,15 +98,32 @@ impl Inspector {
         choices(ui, &mut self.tab, &tabs);
         ui.add_space(2.0);
 
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
-            Tab::Text => self.text(ui, project, id, t),
-            Tab::Place => place(ui, project, id, t),
-            Tab::Color => color(ui, project, id, t),
-            Tab::Time => time(ui, project, id, t),
-        });
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                if is_subtitle && self.tab != Tab::Time {
+                    let mut all = !self.only_this_subtitle;
+                    ui.checkbox(&mut all, t.change_all_subtitles);
+                    self.only_this_subtitle = !all;
+                }
+                match self.tab {
+                    Tab::Text => return self.text(ui, project, id, t),
+                    Tab::Place => place(ui, project, id, t),
+                    Tab::Color => color(ui, project, id, t),
+                    Tab::Time => return time(ui, project, id, t),
+                }
+                None
+            })
+            .inner
     }
 
-    fn text(&mut self, ui: &mut Ui, project: &mut Project, id: u64, t: &Text) {
+    fn text(
+        &mut self,
+        ui: &mut Ui,
+        project: &mut Project,
+        id: u64,
+        t: &Text,
+    ) -> Option<Request> {
         const COLORS: [[u8; 3]; 7] = [
             [255, 255, 255],
             [20, 20, 20],
@@ -91,8 +133,8 @@ impl Inspector {
             [92, 170, 255],
             [255, 140, 200],
         ];
-        let Some(clip) = project.get_mut(id) else { return };
-        let crate::model::Content::Text(style) = &mut clip.content else { return };
+        let clip = project.get_mut(id)?;
+        let Content::Text(style) = &mut clip.content else { return None };
         let edit = egui::TextEdit::multiline(&mut style.text)
             .desired_rows(3)
             .desired_width(f32::INFINITY)
@@ -137,7 +179,36 @@ impl Inspector {
         );
         ui.checkbox(&mut style.bold, t.bold);
         size_slider(ui, &mut clip.look, t);
+        subtitle_list(ui, project, id, t)
     }
+}
+
+/// All subtitles of the same speech below each other, for reading through and correcting.
+fn subtitle_list(ui: &mut Ui, project: &mut Project, id: u64, t: &Text) -> Option<Request> {
+    let sisters = project.sister_subtitles(id);
+    if sisters.is_empty() {
+        return None;
+    }
+    ui.add_space(6.0);
+    label(ui, t.all_subtitles);
+    let mut request = None;
+    for sister in sisters {
+        let Some(clip) = project.get_mut(sister) else { continue };
+        let time = theme::time_label(clip.at);
+        let Content::Text(style) = &mut clip.content else { continue };
+        ui.horizontal(|ui| {
+            let button = toggle(sister == id, RichText::new(time).size(12.5));
+            if ui.add(button.min_size(vec2(62.0, 28.0))).clicked() {
+                request = Some(Request::Show(sister));
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut style.text)
+                    .id_salt(("subtitle", sister))
+                    .desired_width(f32::INFINITY),
+            );
+        });
+    }
+    request
 }
 
 /// Icon and name of a clip.
@@ -204,7 +275,7 @@ fn place(ui: &mut Ui, project: &mut Project, id: u64, t: &Text) {
     }
     ui.add_space(4.0);
     size_slider(ui, look, t);
-    slider(ui, t.angle, &mut look.rotation, -180.0..=180.0, |v| format!("{v:.0}\u{B0}"));
+    slider(ui, t.angle, &mut look.rotation, -180.0..=180.0, DEGREES);
     ui.horizontal(|ui| {
         let turn = ui.button(icon::ARROW_COUNTER_CLOCKWISE);
         if theme::named(turn, t.turn_left, t.turn_left).clicked() {
@@ -223,9 +294,9 @@ fn place(ui: &mut Ui, project: &mut Project, id: u64, t: &Text) {
             look.flip_y = !look.flip_y;
         }
     });
-    slider(ui, t.left_right, &mut look.x, -1.0..=1.0, percent);
-    slider(ui, t.up_down, &mut look.y, -1.0..=1.0, percent);
-    slider(ui, t.opacity, &mut look.opacity, 0.0..=1.0, percent);
+    slider(ui, t.left_right, &mut look.x, -1.0..=1.0, PERCENT);
+    slider(ui, t.up_down, &mut look.y, -1.0..=1.0, PERCENT);
+    slider(ui, t.opacity, &mut look.opacity, 0.0..=1.0, PERCENT);
 
     if picture.is_some() {
         ui.add_space(4.0);
@@ -233,7 +304,7 @@ fn place(ui: &mut Ui, project: &mut Project, id: u64, t: &Text) {
         for (side, name) in [t.crop_left, t.crop_top, t.crop_right, t.crop_bottom].iter().enumerate() {
             // Always leave a little of the picture.
             let most = (0.95 - look.crop[(side + 2) % 4]).max(0.0);
-            slider(ui, name, &mut look.crop[side], 0.0..=0.95, percent);
+            slider(ui, name, &mut look.crop[side], 0.0..=0.95, PERCENT);
             look.crop[side] = look.crop[side].min(most);
         }
     }
@@ -329,43 +400,61 @@ fn color(ui: &mut Ui, project: &mut Project, id: u64, t: &Text) {
         }
     });
     ui.add_space(4.0);
-    slider(ui, t.brightness, &mut look.brightness, -1.0..=1.0, percent);
-    slider(ui, t.contrast, &mut look.contrast, -1.0..=1.0, percent);
-    slider(ui, t.saturation, &mut look.saturation, -1.0..=1.0, percent);
+    slider(ui, t.brightness, &mut look.brightness, -1.0..=1.0, PERCENT);
+    slider(ui, t.contrast, &mut look.contrast, -1.0..=1.0, PERCENT);
+    slider(ui, t.saturation, &mut look.saturation, -1.0..=1.0, PERCENT);
 }
 
-fn time(ui: &mut Ui, project: &mut Project, id: u64, t: &Text) {
-    let Some((lane, index)) = project.spot(id) else { return };
-    let Some(clip) = project.get(id) else { return };
-    let (is_still, length, mut speed) = (clip.is_still(), clip.len(), clip.speed);
-    if is_still {
-        let mut seconds = length as f32;
-        if slider(ui, t.length, &mut seconds, 0.5..=30.0, in_seconds) {
-            let end = clip.start + seconds as f64;
-            project.trim(id, Edge::End, end);
+fn time(ui: &mut Ui, project: &mut Project, id: u64, t: &Text) -> Option<Request> {
+    let (lane, index) = project.spot(id)?;
+    let clip = project.get(id)?;
+    let (is_still, length, speed) = (clip.is_still(), clip.len(), clip.speed);
+    if lane != Lane::Main {
+        let mut at = clip.at;
+        if number_row(ui, t.starts_at, &mut at) {
+            project.move_clip(id, match lane {
+                Lane::Sound(lane) => Target::Sound { lane, at },
+                Lane::Over(lane) => Target::Over { lane, at },
+                Lane::Main => Target::Main(index),
+            });
         }
+    }
+    let mut seconds = length;
+    let changed = if is_still {
+        let mut value = length as f32;
+        let changed = slider(ui, t.length, &mut value, 0.5..=30.0, SECONDS.up_to(3600.0));
+        if changed {
+            seconds = value as f64;
+        }
+        changed
     } else {
-        let mut value = speed as f32;
-        let range = 0.25..=4.0;
-        if slider_with(ui, t.speed, &mut value, range, true, |v| format!("{v:.2}x")) {
-            speed = (value as f64 * 20.0).round() / 20.0;
+        number_row(ui, t.length, &mut seconds)
+    };
+    if changed {
+        let end = project.get(id)?.source_time(seconds);
+        project.trim(id, Edge::End, end);
+    }
+    if !is_still {
+        let (mut value, mut new) = (speed as f32, speed);
+        if slider_with(ui, t.speed, &mut value, SPEED, true, TIMES) {
+            new = (value as f64 * 100.0).round() / 100.0;
         }
         ui.horizontal(|ui| {
             for (name, value) in [("0.5x", 0.5), ("1x", 1.0), ("1.5x", 1.5), ("2x", 2.0)] {
                 if ui.add(toggle(speed == value, name)).clicked() {
-                    speed = value;
+                    new = value;
                 }
             }
         });
-        if speed != project.get(id).map_or(speed, |c| c.speed) {
-            project.set_speed(id, speed);
+        if new != speed {
+            project.set_speed(id, new);
         }
     }
 
-    let Some(clip) = project.get_mut(id) else { return };
+    let clip = project.get_mut(id)?;
     let has_sound = clip.has_sound();
     if has_sound {
-        slider(ui, t.volume, &mut clip.volume, 0.0..=2.0, percent);
+        slider(ui, t.volume, &mut clip.volume, 0.0..=2.0, PERCENT);
         let is_muted = clip.volume <= 0.0;
         let (symbol, name) = if is_muted {
             (icon::SPEAKER_HIGH, t.unmute)
@@ -392,16 +481,102 @@ fn time(ui: &mut Ui, project: &mut Project, id: u64, t: &Text) {
             project.separate_sound(id);
         }
     }
+    if has_sound {
+        let button = ui.button(format!("{}  {}", icon::SUBTITLES, t.make_subtitles));
+        if button.on_hover_text(t.make_subtitles_hint).clicked() {
+            return Some(Request::MakeSubtitles(id));
+        }
+    }
+    None
 }
+
+const SPEED: std::ops::RangeInclusive<f32> = 0.25..=4.0;
 
 // ---- Building blocks ----
 
-fn percent(value: f32) -> String {
-    format!("{:.0}%", value * 100.0)
+/// How a value is written: what it is multiplied by, and what stands behind it.
+#[derive(Clone, Copy)]
+struct Unit {
+    factor: f32,
+    suffix: &'static str,
+    decimals: usize,
+    /// Typing allows more than the slider, up to this.
+    most: Option<f32>,
 }
 
-fn in_seconds(value: f32) -> String {
-    format!("{value:.1} s")
+impl Unit {
+    const fn new(factor: f32, suffix: &'static str, decimals: usize) -> Unit {
+        Unit { factor, suffix, decimals, most: None }
+    }
+
+    const fn up_to(self, most: f32) -> Unit {
+        Unit { most: Some(most), ..self }
+    }
+}
+
+const PERCENT: Unit = Unit::new(100.0, "%", 1);
+const DEGREES: Unit = Unit::new(1.0, "\u{B0}", 1);
+const SECONDS: Unit = Unit::new(1.0, " s", 2);
+const TIMES: Unit = Unit::new(1.0, "x", 2);
+
+/// Reads a number as people type it: with or without its unit, and also with the wide digits
+/// that Chinese keyboards produce.
+fn read_number(text: &str) -> Option<f64> {
+    let text: String = text
+        .chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3002}' => '.',
+            '\u{2212}' => '-',
+            ',' => '.',
+            c => c,
+        })
+        .filter(|c| c.is_ascii_digit() || matches!(c, '.' | '-'))
+        .collect();
+    text.parse().ok()
+}
+
+const NUMBER: f32 = 68.0;
+
+/// A box to type a number into. Dragging it sideways works too.
+fn number(ui: &mut Ui, name: &str, value: &mut f64, range: [f64; 2], unit: Unit) -> bool {
+    let before = *value;
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(6.0, 2.0);
+        ui.spacing_mut().interact_size = vec2(NUMBER, 24.0);
+        ui.style_mut().drag_value_text_style = egui::TextStyle::Small;
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.weak_bg_fill = theme::SHADE;
+        widgets.inactive.bg_stroke = Stroke::new(1.0, theme::LINE);
+        let drag = egui::DragValue::new(value)
+            .range(range[0]..=range[1])
+            .clamp_existing_to_range(false)
+            .speed((range[1] - range[0]).min(200.0) / 400.0)
+            .max_decimals(unit.decimals)
+            .suffix(unit.suffix)
+            .custom_parser(read_number)
+            .update_while_editing(false);
+        ui.add_sized(vec2(NUMBER, 24.0), drag).accessible_name(name);
+    });
+    *value != before
+}
+
+fn row_name(ui: &mut Ui, name: &str) {
+    // The controls themselves carry the name for screen readers.
+    let (rect, _) = ui.allocate_exact_size(vec2(NAME, 22.0), Sense::hover());
+    let ink = ui.visuals().text_color();
+    let font = theme::regular(13.5);
+    ui.painter_at(rect).text(rect.left_center(), egui::Align2::LEFT_CENTER, name, font, ink);
+}
+
+/// Name and a number of seconds, without a slider.
+fn number_row(ui: &mut Ui, name: &str, seconds: &mut f64) -> bool {
+    let row = vec2(ui.available_width(), 26.0);
+    ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+        row_name(ui, name);
+        number(ui, name, seconds, [0.0, 86400.0], SECONDS)
+    })
+    .inner
 }
 
 fn label(ui: &mut Ui, text: &str) {
@@ -409,13 +584,13 @@ fn label(ui: &mut Ui, text: &str) {
 }
 
 fn size_slider(ui: &mut Ui, look: &mut Look, t: &Text) {
-    slider_with(ui, t.size, &mut look.scale, SCALE, true, percent);
+    slider_with(ui, t.size, &mut look.scale, SCALE, true, PERCENT);
 }
 
 fn seconds_slider(ui: &mut Ui, name: &str, value: &mut f64, longest: f32) {
     let mut seconds = *value as f32;
-    if slider(ui, name, &mut seconds, 0.0..=longest.max(0.1), in_seconds) {
-        *value = (seconds as f64 * 10.0).round() / 10.0;
+    if slider(ui, name, &mut seconds, 0.0..=longest.max(0.1), SECONDS) {
+        *value = (seconds as f64 * 100.0).round() / 100.0;
     }
 }
 
@@ -424,44 +599,46 @@ fn slider(
     name: &str,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
-    show: impl Fn(f32) -> String,
+    unit: Unit,
 ) -> bool {
-    slider_with(ui, name, value, range, false, show)
+    slider_with(ui, name, value, range, false, unit)
 }
 
 /// Width of the names in front of sliders.
 const NAME: f32 = 84.0;
 
-/// Name, slider and value in one row. Returns whether the user changed it.
+/// Name, slider and number in one row. Returns whether the user changed it.
 fn slider_with(
     ui: &mut Ui,
     name: &str,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     logarithmic: bool,
-    show: impl Fn(f32) -> String,
+    unit: Unit,
 ) -> bool {
     let row = vec2(ui.available_width(), 26.0);
     ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
         ui.spacing_mut().interact_size.y = 22.0;
-        // The slider itself carries the name for screen readers.
-        let (rect, _) = ui.allocate_exact_size(vec2(NAME, 22.0), Sense::hover());
-        let ink = ui.visuals().text_color();
-        ui.painter_at(rect).text(
-            rect.left_center(),
-            egui::Align2::LEFT_CENTER,
-            name,
-            theme::regular(13.5),
-            ink,
-        );
-        ui.spacing_mut().slider_width = (ui.available_width() - 62.0).max(60.0);
-        let slider = egui::Slider::new(value, range)
+        row_name(ui, name);
+        ui.spacing_mut().slider_width = (ui.available_width() - NUMBER - 18.0).max(60.0);
+        let slider = egui::Slider::new(value, range.clone())
             .show_value(false)
             .logarithmic(logarithmic)
-            .smallest_positive(0.01);
-        let response = ui.add(slider).accessible_name(name);
-        ui.label(RichText::new(show(*value)).size(13.0).color(theme::INK_SOFT));
-        response.changed()
+            .smallest_positive(0.01)
+            // A number typed beyond the end of the slider stays.
+            .clamping(egui::SliderClamping::Never);
+        let slid = ui.add(slider).accessible_name(name).changed();
+        let limits = [*range.start(), unit.most.unwrap_or(*range.end())];
+        if slid {
+            *value = value.clamp(limits[0], limits[1]);
+        }
+        let factor = unit.factor as f64;
+        let mut shown = (*value * unit.factor) as f64;
+        let typed = number(ui, name, &mut shown, limits.map(|l| l as f64 * factor), unit);
+        if typed {
+            *value = (shown / factor) as f32;
+        }
+        slid || typed
     })
     .inner
 }
@@ -498,4 +675,21 @@ fn option<T: PartialEq>(ui: &mut Ui, current: &mut T, value: T, name: &str) -> R
         *current = value;
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_number;
+
+    #[test]
+    fn numbers_are_read_the_way_people_type_them() {
+        assert_eq!(read_number("36"), Some(36.0));
+        assert_eq!(read_number(" -12.5 % "), Some(-12.5));
+        assert_eq!(read_number("1.5x"), Some(1.5));
+        assert_eq!(read_number("0,75"), Some(0.75));
+        // Wide digits, as typed with a Chinese keyboard: 45.5
+        assert_eq!(read_number("\u{FF14}\u{FF15}\u{FF0E}\u{FF15}"), Some(45.5));
+        assert_eq!(read_number("abc"), None);
+        assert_eq!(read_number(""), None);
+    }
 }

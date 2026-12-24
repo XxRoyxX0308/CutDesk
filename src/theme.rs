@@ -88,8 +88,9 @@ pub fn apply(ctx: &egui::Context) {
     });
 }
 
-/// Windows fonts: Segoe UI for Latin letters, Microsoft JhengHei for Chinese.
-/// Chinese is needed even in English mode, because file names can contain it.
+/// Windows fonts: Segoe UI for Latin letters, Microsoft JhengHei for Chinese,
+/// Yu Gothic for Japanese and Malgun Gothic for Korean.
+/// They are needed even in English mode, because file names and subtitles can contain them.
 fn fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Proportional].clone();
@@ -100,7 +101,7 @@ fn fonts() -> egui::FontDefinitions {
         fonts.font_data.insert(file.to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
         Some(file.to_owned())
     };
-    let regular: Vec<String> = ["segoeui.ttf", "msjh.ttc"].into_iter().filter_map(&mut load).collect();
+    let regular: Vec<String> = ["segoeui.ttf", "msjh.ttc", "YuGothR.ttc", "malgun.ttf"].into_iter().filter_map(&mut load).collect();
     let bold: Vec<String> = ["seguisb.ttf", "msjhbd.ttc"].into_iter().filter_map(&mut load).collect();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     let icons = "phosphor".to_owned();

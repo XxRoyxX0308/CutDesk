@@ -84,7 +84,8 @@ fn list_dirs(dir: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn quiet_command(exe: &Path) -> Command {
+/// A program that runs without opening a window.
+pub fn quiet_command(exe: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]

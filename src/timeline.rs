@@ -756,13 +756,12 @@ fn paint_clip(
         marks += &format!("  {}x", clip.speed);
     }
     if !marks.is_empty() && rect.width() > 40.0 {
-        painter.text(
-            rect.right_bottom() - vec2(HANDLE + 4.0, 5.0),
-            Align2::RIGHT_BOTTOM,
-            marks,
-            theme::regular(12.5),
-            theme::MAT_INK,
-        );
+        let galley =
+            painter.layout_no_wrap(marks.trim().to_owned(), theme::regular(12.0), Color32::WHITE);
+        let size = galley.size() + vec2(10.0, 3.0);
+        let at = rect.right_bottom() - vec2(HANDLE + 4.0, 4.0) - size;
+        painter.rect_filled(Rect::from_min_size(at, size), 3, Color32::from_black_alpha(190));
+        painter.galley(at + vec2(5.0, 1.5), galley, Color32::WHITE);
     }
 }
 

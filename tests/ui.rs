@@ -7,9 +7,11 @@ use common::{folder, media, tools};
 use cutdesk::app::{CutDesk, Place};
 use cutdesk::lang::Lang;
 use cutdesk::model::{Backdrop, Clip, Project};
+use cutdesk::speech::{Failure, Line};
 use cutdesk::store::Store;
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Role, Vec2, pos2, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{By, Queryable};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -118,6 +120,15 @@ impl Window {
     fn click(&mut self, name: &str) {
         self.harness.get_by_label_contains(name).click();
         self.harness.run_steps(3);
+    }
+
+    /// Clicks into a number, types a new one and confirms it.
+    fn type_number(&mut self, name: &str, number: &str) {
+        let field = self.harness.get_by_role_and_label(Role::SpinButton, name).rect().center();
+        self.click_at(field);
+        self.harness.event(Event::Text(number.to_owned()));
+        self.harness.step();
+        self.key(Modifiers::NONE, Key::Enter);
     }
 
     fn button(&mut self, pos: Pos2, pressed: bool) {
@@ -351,11 +362,11 @@ fn settings_panel() {
     w.click("Speed & sound");
     w.click("2x");
     assert_eq!(w.lengths(), [6.0, 2.0]);
-    let slider = w.harness.get_by_label("Blend in").rect();
+    let slider = w.harness.get_by_role_and_label(Role::Slider, "Blend in").rect();
     w.click_at(slider.center());
     assert!(w.selected().blend > 0.5, "{}", w.selected().blend);
     // A slider drag is one undo step.
-    let knob = w.harness.get_by_label("Volume").rect().center();
+    let knob = w.harness.get_by_role_and_label(Role::Slider, "Volume").rect().center();
     w.drag(knob, knob - vec2(30.0, 0.0));
     let volume = w.selected().volume;
     assert!(volume > 0.1 && volume < 0.9, "{volume}");
@@ -368,6 +379,90 @@ fn settings_panel() {
     w.click("Speed & sound");
     w.click("Separate the sound");
     assert_eq!((w.selected().volume, w.project().sound.len()), (0.0, 1));
+}
+
+#[test]
+fn numbers_can_be_typed() {
+    let m = media();
+    let mut w = Window::with_clips("numbers", &[&m.wide]);
+    w.import(&[&m.silent], Place::OnTop);
+    let before = w.selected().look;
+    w.type_number("Size", "55");
+    close(w.selected().look.scale, 0.55, 1e-4);
+    w.type_number("Angle", "-12.5");
+    close(w.selected().look.rotation, -12.5, 1e-4);
+    // Units and the wide digits of a Chinese keyboard are fine as well.
+    w.type_number("Left / right", "10 %");
+    close(w.selected().look.x, 0.1, 1e-4);
+    w.type_number("Opacity", "\u{FF18}\u{FF10}");
+    close(w.selected().look.opacity, 0.8, 1e-4);
+    // Too much becomes the most that is possible, and nonsense changes nothing.
+    w.type_number("Opacity", "250");
+    close(w.selected().look.opacity, 1.0, 1e-4);
+    w.type_number("Size", "abc");
+    close(w.selected().look.scale, 0.55, 1e-4);
+    w.shot("14-numbers");
+    // Every number is one undo step. Typing digits did not trigger any shortcut.
+    for _ in 0..5 {
+        w.key(Modifiers::COMMAND, Key::Z);
+    }
+    assert_eq!(w.selected().look, before);
+
+    w.click("Speed & sound");
+    w.type_number("Speed", "1.25");
+    assert_eq!(w.selected().speed, 1.25);
+    w.type_number("Length", "1.5");
+    assert!((w.selected().len() - 1.5).abs() < 1e-6, "{}", w.selected().len());
+    w.type_number("Starts at", "2.75");
+    assert_eq!(w.selected().at, 2.75);
+}
+
+#[test]
+fn subtitles_in_the_window() {
+    let m = media();
+    let mut w = Window::with_clips("subtitles", &[&m.wide, &m.phone]);
+    let at = w.at(1.0);
+    w.click_at(at);
+    w.click("Subtitles");
+    w.harness.get_by_label_contains("Make subtitles");
+    w.shot("15-subtitle-setup");
+    w.click("Cancel");
+    let speaker = w.selected().id;
+    let line = |start: f64, end: f64, text: &str| Line { start, end, text: text.to_owned() };
+    let lines = [
+        line(0.5, 2.0, "Welcome back to the channel."),
+        line(2.2, 4.0, "Today we are going to cook"),
+        line(4.4, 5.8, "\u{5927}\u{5BB6}\u{597D}\u{FF0C}\u{4ECA}\u{5929}\u{526A}\u{5F71}\u{7247}"),
+    ];
+    w.app().finish_subtitles(speaker, Ok(lines.to_vec()));
+    w.harness.run_steps(3);
+    w.harness.get_by_label_contains("3 subtitles added");
+    assert_eq!(w.project().over[0].len(), 3);
+    assert_eq!(w.selected().text().unwrap().text, "Welcome back to the channel.");
+    w.shot("16-subtitles");
+    // Changing the style of one changes all of them, but not the words.
+    w.click("Box");
+    w.type_number("Size", "70");
+    let looks: Vec<f32> = w.project().over[0].iter().map(|c| c.look.scale).collect();
+    assert_eq!(looks, [0.7, 0.7, 0.7]);
+    assert_eq!(w.project().over[0][1].text().unwrap().text, "Today we are going to cook");
+    // Correct a word in the list without leaving it.
+    let field = By::new().role(Role::TextInput).value("Today we are going to cook");
+    let field = w.harness.get(field).rect();
+    w.click_at(field.right_center() - vec2(4.0, 0.0));
+    w.harness.event(Event::Text("!".to_owned()));
+    w.harness.run_steps(2);
+    assert_eq!(w.project().over[0][1].text().unwrap().text, "Today we are going to cook!");
+    // The subtitles go with the clip.
+    let at = w.at(1.0);
+    w.click_at(at);
+    w.key(Modifiers::NONE, Key::Delete);
+    assert!(w.project().over.is_empty());
+
+    let left = w.project().main[0].id;
+    w.app().finish_subtitles(left, Err(Failure::NoSpeech));
+    w.harness.run_steps(2);
+    w.harness.get_by_label_contains("Nobody seems to speak");
 }
 
 #[test]

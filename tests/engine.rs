@@ -8,6 +8,7 @@ use cutdesk::ffmpeg::Pixels;
 use cutdesk::model::{Aspect, Backdrop, Content, Edge, Fps, Kind, Project, Target, TextStyle};
 use cutdesk::player::Player;
 use cutdesk::render::{self, Scene, Studio};
+use cutdesk::speech::{Failure, Job, Line, Phase, Speech, Spoken, Task};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -412,4 +413,69 @@ fn export_speed() {
         let spent = started.elapsed().as_secs_f64();
         println!("{name}: {:.0} s of 1080p in {spent:.1} s, {:.1}x", p.total(), p.total() / spent);
     }
+}
+
+fn wait_for_words(job: &Job) -> Result<Vec<Line>, Failure> {
+    let start = Instant::now();
+    loop {
+        if let Some(outcome) = job.take_outcome() {
+            return outcome;
+        }
+        assert!(start.elapsed() < Duration::from_secs(300), "listening hangs");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Has a Windows voice say two sentences with a long silence in between, and reads them back.
+/// Downloads the speech model if it is not there yet.
+#[test]
+#[ignore]
+fn speech_becomes_subtitles() {
+    let dir = folder("speech");
+    let recording = dir.join("speech.wav");
+    let script = format!(
+        "Add-Type -AssemblyName System.Speech; \
+         $v = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+         $v.SelectVoiceByHints('NotSet', 'NotSet', 0, [Globalization.CultureInfo]'en-US'); \
+         $v.SetOutputToWaveFile('{}'); \
+         $p = New-Object System.Speech.Synthesis.PromptBuilder; \
+         $p.AppendText('Welcome to my kitchen.'); \
+         $p.AppendBreak([TimeSpan]::FromSeconds(5)); \
+         $p.AppendText('First, boil the water.'); $v.Speak($p); $v.Dispose()",
+        recording.display()
+    );
+    let status =
+        std::process::Command::new("powershell").args(["-NoProfile", "-Command", &script]).status();
+    assert!(status.unwrap().success());
+    let media = std::sync::Arc::new(tools().probe(&recording).unwrap());
+    let speech = Speech::new(Speech::default_dir().unwrap());
+    let task = |spoken| Task {
+        media: media.clone(),
+        start: 0.5,
+        end: media.duration,
+        spoken,
+        traditional: true,
+    };
+
+    let started = Instant::now();
+    let job = Job::start(speech.clone(), tools(), task(Spoken::Auto));
+    let lines = wait_for_words(&job).unwrap();
+    println!("{:.1} s of sound took {:.1} s", media.duration, started.elapsed().as_secs_f64());
+    println!("{lines:#?}");
+    assert_eq!(job.phase(), Phase::Listening);
+    assert_eq!(lines.len(), 2);
+    assert!(lines[0].text.to_lowercase().contains("kitchen"));
+    assert!(lines[1].text.to_lowercase().contains("boil the water"));
+    // The second sentence starts after the silence and not in it.
+    assert!(lines[0].end < 3.0 && lines[1].start > 5.5, "{lines:?}");
+
+    // Stopping is quick and leaves no files behind.
+    let job = Job::start(speech, tools(), task(Spoken::English));
+    std::thread::sleep(Duration::from_millis(1500));
+    let stopped = Instant::now();
+    job.cancel();
+    assert_eq!(wait_for_words(&job), Err(Failure::Cancelled));
+    assert!(stopped.elapsed() < Duration::from_secs(1));
+    let left = files_in(&Speech::default_dir().unwrap());
+    assert!(!left.iter().any(|name| name.starts_with("work-")), "{left:?}");
 }

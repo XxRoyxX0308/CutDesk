@@ -38,14 +38,15 @@ fn text_em(canvas: (f32, f32)) -> f32 {
     canvas.0.min(canvas.1) * TEXT_SIZE
 }
 
-/// Text wraps a little before it reaches the sides of the frame.
-fn text_wrap(canvas: (f32, f32)) -> f32 {
-    canvas.0 * 0.92 / text_em(canvas)
+/// Longest line in em. Text wraps a little before it reaches the sides of the frame, unless
+/// it was enlarged on purpose.
+fn text_wrap(canvas: (f32, f32), scale: f32) -> f32 {
+    canvas.0 * 0.92 / (text_em(canvas) * scale.min(1.0))
 }
 
 pub fn draw_text(clip: &Clip, canvas: (f32, f32)) -> Option<Picture> {
     let em = text_em(canvas) * clip.look.scale;
-    Some(text::draw(clip.text()?, em, text_wrap(canvas)))
+    Some(text::draw(clip.text()?, em, text_wrap(canvas, clip.look.scale)))
 }
 
 /// Where a clip sits in a frame, in pixels of that frame.
@@ -64,7 +65,7 @@ impl Place {
         let look = &clip.look;
         let base = if let Some(style) = clip.text() {
             let em = text_em(canvas);
-            let (width, height) = text::size(style, text_wrap(canvas));
+            let (width, height) = text::size(style, text_wrap(canvas, look.scale));
             (width * em, height * em)
         } else {
             let (width, height) =

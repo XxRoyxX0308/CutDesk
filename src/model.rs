@@ -6,6 +6,7 @@
 //!
 //! Lanes come and go by themselves. Nobody has to manage them.
 
+use crate::speech::Line;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -260,6 +261,9 @@ pub struct Clip {
     pub blend: f64,
     #[serde(default)]
     pub look: Look,
+    /// Only for subtitles: the clip whose speech they show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle_of: Option<u64>,
 }
 
 impl Clip {
@@ -280,6 +284,7 @@ impl Clip {
             fade_out: 0.0,
             blend: 0.0,
             look: Look::default(),
+            subtitle_of: None,
         }
     }
 
@@ -572,50 +577,89 @@ impl Project {
         id
     }
 
-    /// Changes the main lane, and takes everything lying on top along with it. A title over
-    /// the third clip stays over the third clip, wherever that ends up.
-    fn change_main(&mut self, change: impl FnOnce(&mut Project)) {
+    /// Makes a change, and takes everything along that belongs to the clips it moves.
+    ///
+    /// - What lies on top follows the main clip below it. A title over the third clip stays
+    ///   over the third clip, wherever that ends up.
+    /// - Subtitles follow the clip whose speech they show, on any lane. They go when the words
+    ///   are cut away.
+    ///
+    /// `edited` is the clip that is being changed itself. It goes where the change puts it.
+    fn change(&mut self, edited: u64, change: impl FnOnce(&mut Project)) {
         enum Anchor {
-            Clip { id: u64, source: f64 },
+            Below { id: u64, source: f64 },
             AfterEnd(f64),
+            Speech { id: u64, source: f64, middle: f64, was_heard: bool, speed: f64 },
         }
+        let anchor = |c: &Clip| {
+            if let Some((owner, start)) =
+                c.subtitle_of.and_then(|id| Some((self.get(id)?, self.start_of(id)?)))
+            {
+                let source = owner.source_time(c.at - start);
+                let middle = source + c.len() / 2.0 * owner.speed;
+                let was_heard = (owner.start..owner.end).contains(&middle);
+                return Anchor::Speech { id: owner.id, source, middle, was_heard, speed: owner.speed };
+            }
+            match self.main_at(c.at) {
+                Some((i, inside)) => {
+                    let below = &self.main[i];
+                    Anchor::Below { id: below.id, source: below.source_time(inside) }
+                }
+                None => Anchor::AfterEnd(c.at - self.main_length()),
+            }
+        };
         let anchors: Vec<(u64, Anchor)> = self
             .over
             .iter()
             .flatten()
-            .map(|c| {
-                let anchor = match self.main_at(c.at) {
-                    Some((i, inside)) => {
-                        let below = &self.main[i];
-                        Anchor::Clip { id: below.id, source: below.source_time(inside) }
-                    }
-                    None => Anchor::AfterEnd(c.at - self.main_length()),
-                };
-                (c.id, anchor)
-            })
+            .filter(|c| c.id != edited)
+            .map(|c| (c.id, anchor(c)))
             .collect();
         change(self);
+
+        let mut gone = Vec::new();
         for (id, anchor) in anchors {
+            let mut length = None;
             let at = match anchor {
                 Anchor::AfterEnd(distance) => Some(self.main_length() + distance),
-                Anchor::Clip { id, source } => self
-                    .main
-                    .iter()
-                    .position(|c| c.id == id)
-                    .map(|i| {
+                Anchor::Below { id, source } => {
+                    self.main.iter().position(|c| c.id == id).map(|i| {
                         let below = &self.main[i];
                         let inside = (source - below.start) / below.speed;
                         self.main_start(i) + inside.clamp(0.0, below.len())
-                    }),
+                    })
+                }
+                Anchor::Speech { id: owner, source, middle, was_heard, speed } => {
+                    let found = self.get(owner).zip(self.start_of(owner));
+                    let is_heard = |c: &Clip| (c.start..c.end).contains(&middle);
+                    let Some((owner, start)) = found.filter(|(c, _)| !was_heard || is_heard(c))
+                    else {
+                        gone.push(id);
+                        continue;
+                    };
+                    let old = self.get(id).map_or(0.0, Clip::len);
+                    let mut from = start + (source - owner.start) / owner.speed;
+                    let mut to = from + old * speed / owner.speed;
+                    if was_heard {
+                        from = from.max(start);
+                        to = to.min(start + owner.len()).max(from + MIN_CLIP);
+                    }
+                    length = Some(to - from);
+                    Some(from)
+                }
             };
-            if let (Some(at), Some(clip)) = (at, self.over.iter_mut().flatten().find(|c| c.id == id)) {
+            let Some(clip) = self.over.iter_mut().flatten().find(|c| c.id == id) else { continue };
+            // Leave clips alone that stay where they are, instead of adding rounding noise.
+            if let Some(at) = at.filter(|at| (at - clip.at).abs() > EPSILON) {
                 clip.at = at.max(0.0);
             }
+            if let Some(length) = length.filter(|length| (length - clip.len()).abs() > EPSILON) {
+                clip.end = clip.start + length * clip.speed;
+            }
         }
-        settle(&mut self.over);
-    }
-
-    fn tidy(&mut self) {
+        for lane in &mut self.over {
+            lane.retain(|c| !gone.contains(&c.id));
+        }
         settle(&mut self.over);
         settle(&mut self.sound);
     }
@@ -654,19 +698,20 @@ impl Project {
         left.end = right.start;
         left.fade_out = 0.0;
         clips.insert(index + 1, right);
+        // Subtitles of the second half now belong to the new clip.
+        for clip in self.over.iter_mut().flatten().filter(|c| c.subtitle_of == Some(id)) {
+            if clip.at + clip.len() / 2.0 >= time {
+                clip.subtitle_of = Some(new_id);
+            }
+        }
         Some(new_id)
     }
 
     pub fn remove(&mut self, id: u64) {
-        match self.spot(id) {
-            Some((Lane::Main, index)) => self.change_main(|p| {
-                p.main.remove(index);
-            }),
-            Some((lane, index)) => {
-                self.lane_mut(lane).remove(index);
-                self.tidy();
-            }
-            None => {}
+        if let Some((lane, index)) = self.spot(id) {
+            self.change(id, |p| {
+                p.lane_mut(lane).remove(index);
+            });
         }
     }
 
@@ -676,9 +721,10 @@ impl Project {
         let mut copy = self.lane(lane)[index].clone();
         copy.id = self.next_id();
         copy.at = copy.until();
+        copy.subtitle_of = None;
         let new_id = copy.id;
         match lane {
-            Lane::Main => self.change_main(|p| p.main.insert(index + 1, copy)),
+            Lane::Main => self.change(new_id, |p| p.main.insert(index + 1, copy)),
             Lane::Over(i) => put(&mut self.over, i, copy),
             Lane::Sound(i) => put(&mut self.sound, i, copy),
         }
@@ -692,47 +738,38 @@ impl Project {
         if is_sound != matches!(target, Target::Sound { .. }) {
             return;
         }
-        let take = |p: &mut Project| p.lane_mut(from).remove(index);
-        match target {
-            Target::Main(to) => self.change_main(|p| {
-                let mut clip = take(p);
-                if from != Lane::Main {
-                    // A clip that joins the main lane is usually meant to fill the frame.
-                    clip.look.reset_place();
+        self.change(id, |p| {
+            let mut clip = p.lane_mut(from).remove(index);
+            match target {
+                Target::Main(to) => {
+                    if from != Lane::Main {
+                        // A clip that joins the main lane is usually meant to fill the frame.
+                        clip.look.reset_place();
+                    }
+                    p.main.insert(to.min(p.main.len()), clip);
                 }
-                p.main.insert(to.min(p.main.len()), clip);
-            }),
-            Target::Over { lane, at } => {
-                let mut clip = None;
-                if from == Lane::Main {
-                    self.change_main(|p| clip = Some(take(p)));
-                } else {
-                    clip = Some(take(self));
+                Target::Over { lane, at } => {
+                    clip.at = at.max(0.0);
+                    clip.blend = 0.0;
+                    if from == Lane::Main && clip.look.is_unplaced() {
+                        // Full size would hide everything below it.
+                        p.put_in_free_corner(&mut clip);
+                    }
+                    put(&mut p.over, lane, clip);
                 }
-                let Some(mut clip) = clip else { return };
-                clip.at = at.max(0.0);
-                clip.blend = 0.0;
-                if from == Lane::Main && clip.look.is_unplaced() {
-                    // Full size would hide everything below it.
-                    self.put_in_free_corner(&mut clip);
+                Target::Sound { lane, at } => {
+                    clip.at = at.max(0.0);
+                    put(&mut p.sound, lane, clip);
                 }
-                put(&mut self.over, lane, clip);
-                self.tidy();
             }
-            Target::Sound { lane, at } => {
-                let mut clip = take(self);
-                clip.at = at.max(0.0);
-                put(&mut self.sound, lane, clip);
-                self.tidy();
-            }
-        }
+        });
     }
 
     /// Drags one end of a clip to `source_time` in the source, clamped to what is valid.
     pub fn trim(&mut self, id: u64, edge: Edge, source_time: f64) {
         let Some((lane, index)) = self.spot(id) else { return };
         if lane == Lane::Main {
-            self.change_main(|p| {
+            self.change(id, |p| {
                 let clip = &mut p.main[index];
                 let (low, high) = clip.limits();
                 let shortest = MIN_CLIP * clip.speed;
@@ -744,37 +781,98 @@ impl Project {
             return;
         }
         // Clips on other lanes stop at their neighbors.
-        let clips = self.lane_mut(lane);
-        let before = index.checked_sub(1).map_or(0.0, |i| clips[i].until());
-        let after = clips.get(index + 1).map_or(f64::MAX, |c| c.at);
-        let clip = &mut clips[index];
-        let (low, high) = clip.limits();
-        let shortest = MIN_CLIP * clip.speed;
-        match edge {
-            Edge::Start => {
-                let low = low.max(clip.start - (clip.at - before) * clip.speed);
-                let start = source_time.min(clip.end - shortest).max(low);
-                clip.at += (start - clip.start) / clip.speed;
-                clip.start = start;
+        self.change(id, |p| {
+            let clips = p.lane_mut(lane);
+            let before = index.checked_sub(1).map_or(0.0, |i| clips[i].until());
+            let after = clips.get(index + 1).map_or(f64::MAX, |c| c.at);
+            let clip = &mut clips[index];
+            let (low, high) = clip.limits();
+            let shortest = MIN_CLIP * clip.speed;
+            match edge {
+                Edge::Start => {
+                    let low = low.max(clip.start - (clip.at - before) * clip.speed);
+                    let start = source_time.min(clip.end - shortest).max(low);
+                    clip.at += (start - clip.start) / clip.speed;
+                    clip.start = start;
+                }
+                Edge::End => {
+                    let high = high.min(clip.start + (after - clip.at) * clip.speed);
+                    clip.end = source_time.max(clip.start + shortest).min(high);
+                }
             }
-            Edge::End => {
-                let high = high.min(clip.start + (after - clip.at) * clip.speed);
-                clip.end = source_time.max(clip.start + shortest).min(high);
-            }
-        }
+        });
     }
 
     pub fn set_speed(&mut self, id: u64, speed: f64) {
-        let change = |p: &mut Project| {
+        self.change(id, |p| {
             if let Some(clip) = p.get_mut(id) {
                 clip.speed = speed;
             }
-        };
-        if matches!(self.spot(id), Some((Lane::Main, _))) {
-            self.change_main(change);
-        } else {
-            change(self);
-            self.tidy();
+        });
+    }
+
+    /// Adds a subtitle for every line and returns the id of the first one. Older subtitles of
+    /// the same clip are replaced, and new ones look like those that are already there.
+    pub fn add_subtitles(&mut self, owner: u64, lines: &[Line]) -> Option<u64> {
+        let known = self.over.iter().flatten().filter(|c| c.subtitle_of.is_some());
+        let model = known.max_by_key(|c| c.subtitle_of == Some(owner)).cloned();
+        for lane in &mut self.over {
+            lane.retain(|c| c.subtitle_of != Some(owner));
+        }
+        settle(&mut self.over);
+        let start = self.start_of(owner)?;
+        let speech = self.get(owner)?.clone();
+        let has_subtitles = |lane: &Vec<Clip>| lane.iter().any(|c| c.subtitle_of.is_some());
+        let lane = self.over.iter().position(has_subtitles).unwrap_or_else(|| {
+            self.over.push(Vec::new());
+            self.over.len() - 1
+        });
+        let mut first = None;
+        for line in lines {
+            let (from, to) = (line.start.max(speech.start), line.end.min(speech.end));
+            if to - from < MIN_CLIP * speech.speed {
+                continue;
+            }
+            let mut style = TextStyle::new(&line.text);
+            let mut clip = Clip::new(self.next_id(), Content::Text(style.clone()));
+            clip.look = Look { y: 0.4, scale: 0.55, ..Look::default() };
+            if let Some(model) = &model {
+                clip.look = model.look;
+                if let Some(old) = model.text() {
+                    style = TextStyle { text: line.text.clone(), ..old.clone() };
+                    clip.content = Content::Text(style);
+                }
+            }
+            clip.subtitle_of = Some(owner);
+            clip.at = start + (from - speech.start) / speech.speed;
+            clip.end = (to - from) / speech.speed;
+            first = first.or(Some(clip.id));
+            put(&mut self.over, lane, clip);
+        }
+        settle(&mut self.over);
+        first
+    }
+
+    /// All subtitles made from the same clip as this one, in order.
+    pub fn sister_subtitles(&self, id: u64) -> Vec<u64> {
+        let Some(owner) = self.get(id).and_then(|c| c.subtitle_of) else { return Vec::new() };
+        let mut sisters: Vec<&Clip> =
+            self.over.iter().flatten().filter(|c| c.subtitle_of == Some(owner)).collect();
+        sisters.sort_by(|a, b| a.at.total_cmp(&b.at));
+        sisters.iter().map(|c| c.id).collect()
+    }
+
+    /// Gives all subtitles of the same clip the place, size and style of this one.
+    pub fn share_subtitle_look(&mut self, id: u64) {
+        let Some(model) = self.get(id).cloned() else { return };
+        let Some(style) = model.text() else { return };
+        for sister in self.sister_subtitles(id) {
+            if let Some(clip) = self.get_mut(sister)
+                && let Content::Text(own) = &mut clip.content
+            {
+                *own = TextStyle { text: std::mem::take(&mut own.text), ..style.clone() };
+                clip.look = model.look;
+            }
         }
     }
 
@@ -789,6 +887,7 @@ impl Project {
         sound.content = Content::Media(Arc::new(Media { kind: Kind::Sound, ..(**media).clone() }));
         sound.at = at;
         sound.look = Look::default();
+        sound.blend = 0.0;
         clip.volume = 0.0;
         put(&mut self.sound, 0, sound);
         Some(new_id)
@@ -1107,6 +1206,81 @@ mod tests {
         assert_eq!(p.get(copy).unwrap().volume, 0.0);
         assert!(p.get(sound).unwrap().is_sound());
         close(p.get(sound).unwrap().at, 10.0);
+    }
+
+    fn line(start: f64, end: f64, text: &str) -> Line {
+        Line { start, end, text: text.to_owned() }
+    }
+
+    fn subtitles(p: &Project) -> Vec<(String, f64, f64)> {
+        let round = |v: f64| (v * 1000.0).round() / 1000.0;
+        let mut found: Vec<_> = p
+            .over
+            .iter()
+            .flatten()
+            .filter(|c| c.subtitle_of.is_some())
+            .map(|c| (c.text().unwrap().text.clone(), round(c.at), round(c.len())))
+            .collect();
+        found.sort_by(|a, b| a.1.total_cmp(&b.1));
+        found
+    }
+
+    #[test]
+    fn subtitles_follow_their_speech() {
+        let mut p = project(&[4.0, 10.0]);
+        let [first, second] = ids(&p.main)[..] else { panic!() };
+        let lines = [line(1.0, 2.0, "a"), line(3.0, 5.0, "b"), line(8.0, 9.0, "c")];
+        p.add_subtitles(second, &lines).unwrap();
+        let of = |list: &[(&str, f64, f64)]| -> Vec<(String, f64, f64)> {
+            list.iter().map(|(t, a, l)| (t.to_string(), *a, *l)).collect()
+        };
+        assert_eq!(p.over.len(), 1);
+        assert_eq!(subtitles(&p), of(&[("a", 5.0, 1.0), ("b", 7.0, 2.0), ("c", 12.0, 1.0)]));
+        // They move, speed up and are cut away together with the words.
+        p.remove(first);
+        assert_eq!(subtitles(&p), of(&[("a", 1.0, 1.0), ("b", 3.0, 2.0), ("c", 8.0, 1.0)]));
+        p.set_speed(second, 2.0);
+        assert_eq!(subtitles(&p), of(&[("a", 0.5, 0.5), ("b", 1.5, 1.0), ("c", 4.0, 0.5)]));
+        p.trim(second, Edge::Start, 3.5);
+        assert_eq!(subtitles(&p), of(&[("b", 0.0, 0.75), ("c", 2.25, 0.5)]));
+        // After a cut, each half keeps its own.
+        let right = p.split(second, 1.5).unwrap();
+        p.remove(second);
+        assert_eq!(subtitles(&p), of(&[("c", 0.75, 0.5)]));
+        p.move_clip(right, Target::Over { lane: 0, at: 5.0 });
+        assert_eq!(subtitles(&p), of(&[("c", 5.75, 0.5)]));
+        p.remove(right);
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn subtitles_of_a_voice_recording_ignore_the_main_lane() {
+        let mut p = project(&[10.0, 10.0]);
+        let voice = p.add_sound(Media { kind: Kind::Sound, ..media(6.0, 0, 0) }, 12.0);
+        p.add_subtitles(voice, &[line(1.0, 2.0, "a")]).unwrap();
+        let first = p.main[0].id;
+        p.trim(first, Edge::End, 8.0);
+        assert_eq!(subtitles(&p)[0].1, 13.0);
+        p.move_clip(voice, Target::Sound { lane: 0, at: 2.0 });
+        assert_eq!(subtitles(&p)[0].1, 3.0);
+    }
+
+    #[test]
+    fn subtitles_are_replaced_and_share_their_look() {
+        let mut p = project(&[10.0]);
+        let id = p.main[0].id;
+        let first = p.add_subtitles(id, &[line(1.0, 2.0, "a"), line(3.0, 4.0, "b")]).unwrap();
+        p.get_mut(first).unwrap().look.y = -0.4;
+        if let Content::Text(style) = &mut p.get_mut(first).unwrap().content {
+            style.color = [1, 2, 3];
+        }
+        p.share_subtitle_look(first);
+        assert_eq!(p.sister_subtitles(first).len(), 2);
+        assert!(p.over[0].iter().all(|c| c.look.y == -0.4));
+        assert_eq!(p.over[0][1].text().unwrap().text, "b");
+        p.add_subtitles(id, &[line(5.0, 6.0, "new")]).unwrap();
+        assert_eq!(subtitles(&p).len(), 1);
+        assert_eq!(p.over[0][0].text().unwrap().color, [1, 2, 3]);
     }
 
     #[test]

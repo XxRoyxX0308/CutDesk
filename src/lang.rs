@@ -4,6 +4,7 @@
 //! points out anything that is missing. Words in {braces} are filled in at run time.
 
 use crate::model::{Aspect, Backdrop};
+use crate::speech::Spoken;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +31,21 @@ impl Lang {
             Lang::TraditionalChinese => &TRADITIONAL_CHINESE,
         }
     }
+}
+
+/// Spoken languages are listed under their own names too.
+fn spoken_name(spoken: Spoken) -> Option<&'static str> {
+    Some(match spoken {
+        Spoken::Auto => return None,
+        Spoken::ChineseTraditional => "中文（繁體）",
+        Spoken::ChineseSimplified => "中文（简体）",
+        Spoken::English => "English",
+        Spoken::Japanese => "日本語",
+        Spoken::Korean => "한국어",
+        Spoken::Spanish => "Español",
+        Spoken::French => "Français",
+        Spoken::German => "Deutsch",
+    })
 }
 
 pub struct Text {
@@ -152,6 +168,27 @@ pub struct Text {
     pub blend_hint: &'static str,
     pub separate_sound: &'static str,
     pub separate_sound_hint: &'static str,
+    pub starts_at: &'static str,
+
+    // Subtitles
+    pub subtitles: &'static str,
+    pub make_subtitles: &'static str,
+    pub make_subtitles_hint: &'static str,
+    pub subtitles_need_sound: &'static str,
+    pub subtitles_from: &'static str,
+    pub spoken_language: &'static str,
+    pub spoken_auto: &'static str,
+    pub first_download: &'static str,
+    pub start: &'static str,
+    pub download_and_start: &'static str,
+    pub downloading: &'static str,
+    pub listening: &'static str,
+    pub no_speech: &'static str,
+    pub subtitles_added: &'static str,
+    pub download_failed: &'static str,
+    pub subtitles_failed: &'static str,
+    pub change_all_subtitles: &'static str,
+    pub all_subtitles: &'static str,
 
     // Export
     pub export_title: &'static str,
@@ -194,6 +231,10 @@ impl Text {
             Aspect::Tall => self.shape_tall,
             Aspect::Square => self.shape_square,
         }
+    }
+
+    pub fn spoken(&self, spoken: Spoken) -> &'static str {
+        spoken_name(spoken).unwrap_or(self.spoken_auto)
     }
 
     pub fn backdrop(&self, backdrop: Backdrop) -> &'static str {
@@ -331,6 +372,27 @@ static ENGLISH: Text = Text {
     blend_hint: "The clip before dissolves into this one.",
     separate_sound: "Separate the sound",
     separate_sound_hint: "Puts the sound on its own line",
+    starts_at: "Starts at",
+
+    subtitles: "Subtitles",
+    make_subtitles: "Make subtitles",
+    make_subtitles_hint: "Write down what is said in this clip",
+    subtitles_need_sound: "First click the clip or sound you want subtitles for.",
+    subtitles_from: "From {name}, {time} long",
+    spoken_language: "Language",
+    spoken_auto: "Find out by itself",
+    first_download: "The first time, CutDesk downloads a speech model of {size} MB. \
+                     After that it works without internet. Your sound stays on this computer.",
+    start: "Start",
+    download_and_start: "Download and start",
+    downloading: "Downloading the speech model",
+    listening: "Listening",
+    no_speech: "Nobody seems to speak in this clip.",
+    subtitles_added: "{count} subtitles added. You can correct the words in the panel on the right.",
+    download_failed: "The download stopped: {error}. Try again to continue where it left off.",
+    subtitles_failed: "The subtitles could not be made: {error}",
+    change_all_subtitles: "Change all subtitles together",
+    all_subtitles: "All subtitles",
 
     export_title: "Export video",
     size_original: "Original size",
@@ -484,6 +546,27 @@ static TRADITIONAL_CHINESE: Text = Text {
     blend_hint: "前一段會慢慢變成這一段。",
     separate_sound: "把聲音分開",
     separate_sound_hint: "把聲音移到自己的軌道",
+    starts_at: "開始時間",
+
+    subtitles: "字幕",
+    make_subtitles: "產生字幕",
+    make_subtitles_hint: "把這段裡說的話變成字幕",
+    subtitles_need_sound: "請先點選要產生字幕的影片或聲音。",
+    subtitles_from: "來源：{name}，長度 {time}",
+    spoken_language: "說話的語言",
+    spoken_auto: "自動偵測",
+    first_download: "第一次使用要下載 {size} MB 的語音模型，之後不用網路也能用。\
+                     聲音只在這台電腦上處理，不會上傳。",
+    start: "開始",
+    download_and_start: "下載並開始",
+    downloading: "下載語音模型中",
+    listening: "辨識語音中",
+    no_speech: "這段聲音裡聽不到有人說話。",
+    subtitles_added: "加入了 {count} 句字幕，可以在右邊修改文字。",
+    download_failed: "下載中斷：{error}。再試一次會從中斷的地方繼續。",
+    subtitles_failed: "無法產生字幕：{error}",
+    change_all_subtitles: "一起調整所有字幕",
+    all_subtitles: "所有字幕",
 
     export_title: "匯出影片",
     size_original: "原始大小",

@@ -2,6 +2,7 @@
 
 use crate::lang::Lang;
 use crate::model::Project;
+use crate::speech::Spoken;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io;
 use std::path::PathBuf;
@@ -10,6 +11,8 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Settings {
     pub lang: Lang,
+    /// Language last chosen for making subtitles.
+    pub spoken: Spoken,
 }
 
 /// A folder with two small JSON files.
