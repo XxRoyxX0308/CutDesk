@@ -1,9 +1,9 @@
 //! Preview: plays the timeline from any point, and shows single frames while scrubbing.
 //! The sound card is the clock. Frames are shown when the sound reaches them.
 
-use crate::ffmpeg::{FrameSpec, Pixels, Tools, grab_frame};
-use crate::model::{Clip, Fps, Media, Project, limit_long_side};
-use crate::render;
+use crate::ffmpeg::{Pixels, Tools};
+use crate::model::{Fps, Project, limit_long_side};
+use crate::render::{self, Scene, Studio};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -63,10 +63,9 @@ impl Player {
         if self.position >= project.total() - 1.0 / FPS.value() {
             self.position = 0.0;
         }
-        let clips = project.tail(self.position);
-        if !clips.is_empty() {
+        if project.total() > 0.0 {
             let size = preview_size(project);
-            self.session = Some(Session::start(tools, clips, size, self.position, self.with_sound));
+            self.session = Some(Session::start(tools, project, size, self.position, self.with_sound));
         }
     }
 
@@ -78,22 +77,25 @@ impl Player {
     pub fn seek(&mut self, project: &Project, time: f64) {
         self.session = None;
         self.position = time.clamp(0.0, project.total());
-        match project.locate(self.position) {
-            Some((i, inside)) => {
-                let clip = &project.clips[i];
-                // At the very end, show the last frame that belongs to the clip.
-                let inside = inside.min(clip.len() - 1.0 / clip.media.fps.value()).max(0.0);
-                self.show_source_frame(project, &clip.media, clip.start + inside);
-            }
-            None => self.texture = None,
-        }
+        self.refresh(project);
     }
 
-    /// Shows a frame of a source file without moving the playhead, used while trimming.
-    pub fn show_source_frame(&mut self, project: &Project, media: &Arc<Media>, time: f64) {
+    /// Draws the current moment again after something in it has changed. Stops playback.
+    pub fn refresh(&mut self, project: &Project) {
         self.session = None;
+        self.position = self.position.min(project.total());
+        self.show(project, Scene::at(project, self.position));
+    }
+
+    /// Shows one clip at a time of its source without moving the playhead, for trimming.
+    pub fn show_source_frame(&mut self, project: &Project, id: u64, source_time: f64) {
+        self.session = None;
+        self.show(project, Scene::of_clip(project, id, source_time));
+    }
+
+    fn show(&self, project: &Project, scene: Scene) {
         if let Some(scrubber) = &self.scrubber {
-            scrubber.request(media.clone(), time, preview_size(project));
+            scrubber.request(scene, preview_size(project));
         }
     }
 
@@ -175,13 +177,15 @@ struct Session {
 impl Session {
     fn start(
         tools: &Tools,
-        clips: Vec<Clip>,
+        project: &Project,
         size: (u32, u32),
-        offset: f64,
+        position: f64,
         with_sound: bool,
     ) -> Session {
         let shared = Arc::new(Shared::default());
-        let length = render::frame_count(&clips, FPS) as f64 / FPS.value();
+        let from = (position * FPS.value()) as u64;
+        let offset = from as f64 / FPS.value();
+        let length = render::frame_count(project, FPS) as f64 / FPS.value() - offset;
 
         // About one second of sound may wait in line.
         let (sound_tx, sound_rx) = sync_channel::<Vec<f32>>(48);
@@ -195,18 +199,17 @@ impl Session {
             Clock::Wall(_) => SILENT_RATE,
         };
         if matches!(clock, Clock::Sound { .. }) {
-            let (tools, clips, shared) = (tools.clone(), clips.clone(), shared.clone());
-            std::thread::spawn(move || play_sound(&tools, &clips, rate, &shared, sound_tx));
+            let (tools, project, shared) = (tools.clone(), project.clone(), shared.clone());
+            std::thread::spawn(move || play_sound(&tools, &project, rate, from, &shared, sound_tx));
         } else {
             shared.sound_ready.store(true, Relaxed);
         }
 
         let (frame_tx, frames) = sync_channel(12);
-        let tools = tools.clone();
+        let (tools, project) = (tools.clone(), project.clone());
         std::thread::spawn(move || {
-            let spec = FrameSpec { width: size.0, height: size.1, pixels: Pixels::Rgba };
-            render::video(&tools, &clips, FPS, spec, |number, rgba| {
-                frame_tx.send((number, to_image(size, rgba))).is_ok()
+            render::video(&tools, &project, FPS, size, Pixels::Rgba, from, |number, rgba| {
+                frame_tx.send((number - from, to_image(size, rgba))).is_ok()
             });
         });
 
@@ -252,10 +255,17 @@ impl Session {
     }
 }
 
-fn play_sound(tools: &Tools, clips: &[Clip], rate: u32, shared: &Shared, tx: SyncSender<Vec<f32>>) {
+fn play_sound(
+    tools: &Tools,
+    project: &Project,
+    rate: u32,
+    from: u64,
+    shared: &Shared,
+    tx: SyncSender<Vec<f32>>,
+) {
     const HEAD_START: usize = 10;
     let mut sent = 0;
-    render::audio(tools, clips, FPS, rate, |block| {
+    render::audio(tools, project, FPS, rate, from, |block| {
         let ok = tx.send(block).is_ok();
         sent += 1;
         if sent == HEAD_START {
@@ -333,8 +343,7 @@ fn build_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
 }
 
 struct ScrubRequest {
-    media: Arc<Media>,
-    time: f64,
+    scene: Scene,
     size: (u32, u32),
 }
 
@@ -346,7 +355,7 @@ struct ScrubState {
     closed: bool,
 }
 
-/// Fetches single frames in the background. Only the newest request matters.
+/// Draws single moments in the background. Only the newest request matters.
 struct Scrubber(Arc<(Mutex<ScrubState>, Condvar)>);
 
 impl Scrubber {
@@ -355,6 +364,7 @@ impl Scrubber {
         let worker = shared.clone();
         std::thread::spawn(move || {
             let (state, wake) = &*worker;
+            let mut studio = Studio::new(tools);
             loop {
                 let request = {
                     let mut state = state.lock().unwrap();
@@ -369,11 +379,8 @@ impl Scrubber {
                         state = wake.wait(state).unwrap();
                     }
                 };
-                let (width, height) = request.size;
-                let spec = FrameSpec { width, height, pixels: Pixels::Rgba };
-                let frame = grab_frame(&tools, &request.media, request.time, spec)
-                    .unwrap_or_else(|| spec.black());
-                let image = to_image(request.size, &frame);
+                let frame = studio.draw(&request.scene, request.size);
+                let image = to_image(request.size, &frame.data);
                 {
                     let mut state = state.lock().unwrap();
                     state.result = Some(image);
@@ -385,8 +392,8 @@ impl Scrubber {
         Scrubber(shared)
     }
 
-    fn request(&self, media: Arc<Media>, time: f64, size: (u32, u32)) {
-        self.0.0.lock().unwrap().request = Some(ScrubRequest { media, time, size });
+    fn request(&self, scene: Scene, size: (u32, u32)) {
+        self.0.0.lock().unwrap().request = Some(ScrubRequest { scene, size });
         self.0.1.notify_one();
     }
 

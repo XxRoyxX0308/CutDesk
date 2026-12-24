@@ -1,6 +1,6 @@
 //! Thumbnails and waveforms for the timeline, made in the background and kept in memory.
 
-use crate::ffmpeg::{FrameReader, FrameSpec, Pick, Pixels, Tools, grab_frame, read_peaks};
+use crate::ffmpeg::{FrameReader, FrameSpec, Pick, Section, Tools, grab, read_peaks};
 use crate::model::{Fps, Media};
 use eframe::egui;
 use std::collections::HashMap;
@@ -183,7 +183,7 @@ fn make_thumbs(
         let media = &batch[0].media;
         let width = THUMB_HEIGHT as f64 * media.width as f64 / media.height as f64;
         let width = ((width / 2.0).round() as u32 * 2).clamp(16, 512);
-        let spec = FrameSpec { width, height: THUMB_HEIGHT, pixels: Pixels::Rgba };
+        let spec = FrameSpec::rgba(width, THUMB_HEIGHT);
         read_batch(tools, &batch, spec, |key, rgba| {
             let size = [width as usize, THUMB_HEIGHT as usize];
             let image = egui::ColorImage::from_rgba_premultiplied(size, rgba);
@@ -220,9 +220,10 @@ fn read_batch(tools: &Tools, batch: &[Job], spec: FrameSpec, mut done: impl FnMu
     if batch.len() > 1 {
         let start = (first.key.index * step) as f64 / 1000.0;
         let length = ((last.key.index - first.key.index + 1) * step) as f64 / 1000.0;
+        let section = Section { start, length, speed: 1.0 };
         let fps = Fps { num: 1000, den: step as u32 };
         let reader =
-            FrameReader::open(tools, &first.media, start, length, fps, Pick::Current, spec);
+            FrameReader::open(tools, &first.media, section, fps, Pick::Current, spec);
         if let Ok(mut reader) = reader {
             let mut frame = vec![0; spec.bytes()];
             for index in first.key.index..=last.key.index {
@@ -238,8 +239,8 @@ fn read_batch(tools: &Tools, batch: &[Job], spec: FrameSpec, mut done: impl FnMu
     // Single pictures, and any that are too close to the end for the reader above.
     for key in todo {
         let time = (key.index * step) as f64 / 1000.0;
-        if let Some(frame) = grab_frame(tools, &first.media, time, spec) {
-            done(key, &frame);
+        if let Some(picture) = grab(tools, &first.media, time, spec.width, spec.height) {
+            done(key, &picture.data);
         }
     }
 }

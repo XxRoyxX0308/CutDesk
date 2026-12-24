@@ -28,6 +28,12 @@ pub struct Media {
     pub hdr: PathBuf,
     /// Black and quiet, except for a white flash with a beep from 2.0 to 2.2 s.
     pub flash: PathBuf,
+    /// A song: 20 s of a 600 Hz tone.
+    pub song: PathBuf,
+    /// 400x300, green, with the right half see-through.
+    pub logo: PathBuf,
+    /// 1200x800 on disk, but marked as held upright: shown as 800x1200.
+    pub photo: PathBuf,
     pub not_a_video: PathBuf,
 }
 
@@ -42,6 +48,9 @@ pub fn media() -> &'static Media {
             silent: dir.join("silent.mp4"),
             hdr: dir.join("hdr.mp4"),
             flash: dir.join("flash.mp4"),
+            song: dir.join("song.mp3"),
+            logo: dir.join("logo.png"),
+            photo: dir.join("photo.jpg"),
             not_a_video: dir.join("notes.txt"),
         };
         std::fs::write(&media.not_a_video, "hello").unwrap();
@@ -77,6 +86,13 @@ pub fn media() -> &'static Media {
                     "volume=0:enable='not(between(t,2,2.2))'", "-pix_fmt", "yuv420p"], &media.flash)
             });
         });
+        make(&["-f", "lavfi", "-i", "sine=600:r=44100:d=20"], &media.song);
+        make(&["-f", "lavfi", "-i", "color=0x00FF00:s=400x300", "-frames:v", "1", "-vf",
+            "format=rgba,geq=r=0:g=255:b=0:a='if(lt(X,200),255,0)'"], &media.logo);
+        let flat = dir.join("flat.jpg");
+        make(&["-f", "lavfi", "-i", "color=red:s=1200x800", "-frames:v", "1", "-pix_fmt",
+            "yuvj420p"], &flat);
+        std::fs::write(&media.photo, held_upright(&std::fs::read(flat).unwrap())).unwrap();
         media
     })
 }
@@ -84,4 +100,13 @@ pub fn media() -> &'static Media {
 fn make(args: &[&str], to: &Path) {
     let status = tools().ffmpeg().arg("-y").args(args).arg(to).status().unwrap();
     assert!(status.success(), "could not make {}", to.display());
+}
+
+/// Adds the note that cameras write into a JPEG when they are held upright.
+fn held_upright(jpeg: &[u8]) -> Vec<u8> {
+    let mut exif = b"Exif\0\0MM\0*\0\0\0\x08\0\x01".to_vec();
+    // One entry: tag 0x0112 (orientation), type SHORT, one value, 6 = turn right.
+    exif.extend(b"\x01\x12\0\x03\0\0\0\x01\0\x06\0\0\0\0\0\0");
+    let length = (exif.len() as u16 + 2).to_be_bytes();
+    [&jpeg[..2], b"\xFF\xE1", &length, &exif, &jpeg[2..]].concat()
 }

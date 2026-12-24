@@ -4,10 +4,10 @@ mod common;
 
 use common::{folder, media, tools};
 use cutdesk::export::{Export, Outcome};
-use cutdesk::ffmpeg::{FrameSpec, Pixels};
-use cutdesk::model::{Aspect, Edge, Fps, Project};
+use cutdesk::ffmpeg::Pixels;
+use cutdesk::model::{Aspect, Backdrop, Content, Edge, Fps, Kind, Project, Target, TextStyle};
 use cutdesk::player::Player;
-use cutdesk::render;
+use cutdesk::render::{self, Scene, Studio};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -53,6 +53,11 @@ fn probing_real_files() {
 
     assert!(!t.probe(&m.silent).unwrap().has_audio);
     assert!(t.probe(&m.hdr).unwrap().hdr);
+    assert_eq!(t.probe(&m.song).unwrap().kind, Kind::Sound);
+    let logo = t.probe(&m.logo).unwrap();
+    assert_eq!((logo.kind, logo.width, logo.height), (Kind::Image, 400, 300));
+    let photo = t.probe(&m.photo).unwrap();
+    assert_eq!((photo.kind, photo.width, photo.height), (Kind::Image, 800, 1200), "held upright");
     assert!(t.probe(&m.not_a_video).is_none());
     assert!(t.probe(Path::new("does-not-exist.mp4")).is_none());
 }
@@ -62,10 +67,17 @@ fn exporting_a_mix_of_everything() {
     let m = media();
     let mut p = project(&[&m.wide, &m.phone, &m.silent, &m.hdr]);
     p.aspect = Aspect::Wide;
-    p.split(2.5).unwrap();
-    let first = p.clips[0].id;
+    let first = p.main[0].id;
+    p.split(first, 2.5).unwrap();
     p.trim(first, Edge::Start, 0.7);
-    p.move_clip(0, 3);
+    p.move_clip(first, Target::Main(3));
+    p.set_speed(first, 1.5);
+    p.main[2].blend = 0.5;
+    p.main[1].fade_in = 0.5;
+    p.append(tools().probe(&m.photo).unwrap());
+    p.add_over(Content::Media(tools().probe(&m.logo).unwrap().into()), 1.0);
+    p.add_over(Content::Text(TextStyle::new("Title")), 2.0);
+    p.add_sound(tools().probe(&m.song).unwrap(), 0.0);
     let dir = folder("mix");
     let out = dir.join("out.mp4");
     let export = Export::start(tools(), p.clone(), (640, 360), out.clone());
@@ -83,10 +95,9 @@ fn exporting_a_mix_of_everything() {
 fn flash_and_beep(path: &Path) -> (Vec<f64>, Vec<f64>) {
     let p = project(&[path]);
     let fps = Fps { num: 30, den: 1 };
-    let spec = FrameSpec { width: 32, height: 18, pixels: Pixels::Rgba };
     let (mut flashes, mut beeps) = (Vec::new(), Vec::new());
     let mut lit = false;
-    render::video(&tools(), &p.clips, fps, spec, |n, frame| {
+    render::video(&tools(), &p, fps, (32, 18), Pixels::Rgba, 0, |n, frame| {
         let now = frame[frame.len() / 2] > 128;
         if now && !lit {
             flashes.push(n as f64 / fps.value());
@@ -95,7 +106,7 @@ fn flash_and_beep(path: &Path) -> (Vec<f64>, Vec<f64>) {
         true
     });
     let (mut at, mut last_loud) = (0usize, None::<usize>);
-    render::audio(&tools(), &p.clips, fps, 48000, |block| {
+    render::audio(&tools(), &p, fps, 48000, 0, |block| {
         for pair in block.as_chunks::<2>().0 {
             if pair[0].abs() > 0.03 {
                 if last_loud.is_none_or(|l| at - l > 4800) {
@@ -116,12 +127,12 @@ fn picture_and_sound_stay_in_step_after_cuts() {
     let mut p = project(&[&m.flash, &m.flash, &m.flash]);
     // Awkward cut points on purpose. Each clip holds one flash at source time 2.0.
     for (i, (start, end)) in [(0.517, 3.203), (1.111, 2.977), (1.739, 3.9)].into_iter().enumerate() {
-        let id = p.clips[i].id;
+        let id = p.main[i].id;
         p.trim(id, Edge::Start, start);
         p.trim(id, Edge::End, end);
     }
     let expected: Vec<f64> =
-        (0..3).map(|i| p.start_of(i) + 2.0 - p.clips[i].start).collect();
+        (0..3).map(|i| p.main_start(i) + 2.0 - p.main[i].start).collect();
     let out = folder("sync").join("out.mp4");
     let export = Export::start(tools(), p, (320, 180), out.clone());
     assert_eq!(wait(&export), Outcome::Done);
@@ -139,9 +150,9 @@ fn volume_and_mute_reach_the_export() {
     let m = media();
     let loudest = |volume: f32| {
         let mut p = project(&[&m.flash]);
-        p.clips[0].volume = volume;
+        p.main[0].volume = volume;
         let mut peak = 0f32;
-        render::audio(&tools(), &p.clips, Fps::PREVIEW, 48000, |b| {
+        render::audio(&tools(), &p, Fps::PREVIEW, 48000, 0, |b| {
             peak = b.iter().fold(peak, |a, s| a.max(s.abs()));
             true
         });
@@ -183,15 +194,150 @@ fn a_folder_that_cannot_be_written_gives_an_error() {
 #[test]
 fn hdr_is_brought_into_normal_range() {
     let p = project(&[&media().hdr]);
-    let spec = FrameSpec { width: 64, height: 36, pixels: Pixels::Rgba };
     let mut frames = 0;
-    render::video(&tools(), &p.clips, Fps::PREVIEW, spec, |_, frame| {
+    render::video(&tools(), &p, Fps::PREVIEW, (64, 36), Pixels::Rgba, 0, |_, frame| {
         frames += 1;
         let max = frame.as_chunks::<4>().0.iter().map(|p| p[0].max(p[1]).max(p[2])).max().unwrap();
         assert!(max > 100, "picture should not be black");
         true
     });
     assert_eq!(frames, 90);
+}
+
+/// One moment of a project as RGB, addressed from 0 to 1 in both directions.
+fn moment(p: &Project, time: f64) -> impl Fn(f32, f32) -> [u8; 3] {
+    let (width, height) = (320, 180);
+    let canvas = Studio::new(tools()).draw(&Scene::at(p, time), (width, height));
+    move |x, y| {
+        let column = (x * width as f32) as usize;
+        let row = (y * height as f32) as usize;
+        let at = (row * width as usize + column) * 4;
+        canvas.data[at..at + 3].try_into().unwrap()
+    }
+}
+
+fn near(a: [u8; 3], b: [u8; 3], slack: u8) -> bool {
+    a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= slack)
+}
+
+#[test]
+fn several_pictures_share_one_frame() {
+    let m = media();
+    // Black below. A red photo in the left half, a see-through logo upper right.
+    let mut p = project(&[&m.flash]);
+    let photo = p.add_over(Content::Media(tools().probe(&m.photo).unwrap().into()), 0.0);
+    p.get_mut(photo).unwrap().look.fill([0.0, 0.0, 0.5, 1.0], 800.0 / 1200.0, 16.0 / 9.0);
+    let logo = p.add_over(Content::Media(tools().probe(&m.logo).unwrap().into()), 0.0);
+    p.get_mut(logo).unwrap().look.corner(1.0, -1.0, 4.0 / 3.0, 16.0 / 9.0);
+    let at = moment(&p, 0.5);
+    assert!(near(at(0.02, 0.05), [254, 0, 0], 6) && near(at(0.48, 0.95), [254, 0, 0], 6));
+    assert!(near(at(0.55, 0.9), [0, 0, 0], 6), "{:?}", at(0.55, 0.9));
+    // Logo: 27% wide, against the right side. Its left half is green, the rest see-through.
+    assert!(near(at(0.75, 0.2), [0, 255, 0], 6), "{:?}", at(0.75, 0.2));
+    assert!(near(at(0.93, 0.2), [0, 0, 0], 6), "{:?}", at(0.93, 0.2));
+    drop(at);
+    // Once the photo is over, only the main clip is left there.
+    p.trim(photo, Edge::End, 2.0);
+    assert!(near(moment(&p, 1.9)(0.1, 0.5), [254, 0, 0], 6));
+    assert!(near(moment(&p, 3.0)(0.1, 0.5), [0, 0, 0], 6));
+}
+
+#[test]
+fn the_export_looks_like_the_preview() {
+    let m = media();
+    let mut p = project(&[&m.wide, &m.phone]);
+    p.backdrop = Backdrop::Blur;
+    let id = p.add_over(Content::Media(tools().probe(&m.silent).unwrap().into()), 1.0);
+    let look = &mut p.get_mut(id).unwrap().look;
+    (look.rotation, look.opacity, look.scale) = (20.0, 0.8, 0.5);
+    p.main[1].look.saturation = -1.0;
+    p.main[1].blend = 1.0;
+    let out = folder("same").join("out.mp4");
+    let export = Export::start(tools(), p.clone(), (640, 360), out.clone());
+    assert_eq!(wait(&export), Outcome::Done);
+    let made = project(&[&out]);
+    // Plain, with something on top, while dissolving, and with a blurred backdrop.
+    for time in [0.5, 2.0, 6.5, 8.0] {
+        let (preview, exported) = (moment(&p, time), moment(&made, time));
+        let mut total = 0u32;
+        for i in 0..400 {
+            let (x, y) = ((i % 20) as f32 / 20.0 + 0.025, (i / 20) as f32 / 20.0 + 0.025);
+            total += preview(x, y).iter().zip(exported(x, y)).map(|(a, b)| a.abs_diff(b) as u32).sum::<u32>();
+        }
+        let average = total as f32 / 1200.0;
+        assert!(average < 9.0, "at {time} s the average difference is {average}");
+    }
+}
+
+#[test]
+fn speed_changes_picture_and_sound_together() {
+    let mut p = project(&[&media().flash]);
+    p.set_speed(1, 2.0);
+    let out = folder("speed").join("out.mp4");
+    let export = Export::start(tools(), p.clone(), (320, 180), out.clone());
+    assert_eq!(wait(&export), Outcome::Done);
+    let (flashes, beeps) = flash_and_beep(&out);
+    assert_eq!((flashes.len(), beeps.len()), (1, 1), "{flashes:?} {beeps:?}");
+    assert!((flashes[0] - 1.0).abs() < 0.05, "{flashes:?}");
+    assert!((beeps[0] - 1.0).abs() < 0.08, "{beeps:?}");
+}
+
+/// Loudness of a stretch of the mix.
+fn loudness(p: &Project, from: f64, to: f64) -> f32 {
+    let (mut at, mut sum, mut count) = (0u64, 0f64, 0u64);
+    render::audio(&tools(), p, Fps::PREVIEW, 48000, 0, |block| {
+        for pair in block.as_chunks::<2>().0 {
+            let time = at as f64 / 48000.0;
+            if (from..to).contains(&time) {
+                sum += (pair[0] as f64).powi(2);
+                count += 1;
+            }
+            at += 1;
+        }
+        true
+    });
+    (sum / count.max(1) as f64).sqrt() as f32
+}
+
+#[test]
+fn music_mixes_in_fades_and_stops_with_the_picture() {
+    let m = media();
+    let mut p = project(&[&m.silent]);
+    let song = p.add_sound(tools().probe(&m.song).unwrap(), 1.0);
+    assert_eq!(render::sample_count(&p, Fps::PREVIEW, 48000), 3 * 48000);
+    assert_eq!(loudness(&p, 0.0, 0.98), 0.0);
+    let full = loudness(&p, 1.2, 2.9);
+    assert!(full > 0.05);
+    let clip = p.get_mut(song).unwrap();
+    (clip.fade_in, clip.fade_out) = (1.0, 1.0);
+    // The fade out happens at the end of the movie, although the song is much longer.
+    assert!(loudness(&p, 1.0, 1.2) < full * 0.3);
+    assert!(loudness(&p, 2.8, 3.0) < full * 0.3);
+    assert!(loudness(&p, 1.9, 2.1) > full * 0.8);
+}
+
+#[test]
+fn playback_can_start_anywhere() {
+    let m = media();
+    let mut p = project(&[&m.wide, &m.phone]);
+    p.add_over(Content::Media(tools().probe(&m.silent).unwrap().into()), 1.0);
+    let fps = Fps::PREVIEW;
+    // Frame 75 must be the same whether or not everything before it was shown.
+    let frame = |from: u64| {
+        let mut found = Vec::new();
+        render::video(&tools(), &p, fps, (320, 180), Pixels::Rgba, from, |number, data| {
+            assert!(number >= from);
+            if number == 75 {
+                found = data.to_vec();
+            }
+            number < 75
+        });
+        found
+    };
+    let (a, b) = (frame(0), frame(70));
+    assert_eq!(a.len(), 320 * 180 * 4);
+    let average = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b) as f64).sum::<f64>() / a.len() as f64;
+    assert!(average < 1.0, "{average}");
 }
 
 /// Needs a real sound device, so it only runs when asked for:
@@ -202,9 +348,17 @@ fn hdr_is_brought_into_normal_range() {
 fn the_sound_card_keeps_time() {
     let sample = std::env::var_os("CUTDESK_SAMPLE").map(std::path::PathBuf::from);
     let mut p = project(&[sample.as_deref().unwrap_or(&media().wide)]);
-    p.split(1.5).unwrap();
-    for clip in &mut p.clips {
-        clip.volume = 0.01;
+    p.split(1, 1.5).unwrap();
+    // A busy movie: three videos at once, a title and music.
+    for _ in 0..2 {
+        let video = tools().probe(&media().wide).unwrap();
+        p.add_over(Content::Media(video.into()), 0.5);
+    }
+    p.over[0][0].look.rotation = 10.0;
+    p.add_over(Content::Text(TextStyle::new("Title")), 0.5);
+    p.add_sound(tools().probe(&media().song).unwrap(), 0.0);
+    for lane in p.over.iter_mut().chain(&mut p.sound).chain([&mut p.main]) {
+        lane.iter_mut().for_each(|clip| clip.volume = 0.005);
     }
     let ctx = eframe::egui::Context::default();
     let mut player = Player::new(&ctx, Some(tools()), true);
@@ -237,5 +391,25 @@ fn the_sound_card_keeps_time() {
             std::thread::sleep(Duration::from_millis(1));
         }
         println!("frame at {time} s after {} ms", asked.elapsed().as_millis());
+    }
+}
+
+/// Prints how fast exporting is. Run like the test above.
+#[test]
+#[ignore]
+fn export_speed() {
+    let m = media();
+    let plain = project(&[&m.wide, &m.wide, &m.wide]);
+    let mut busy = plain.clone();
+    for at in [0.0, 0.0, 6.0] {
+        busy.add_over(Content::Media(tools().probe(&m.wide).unwrap().into()), at);
+    }
+    busy.add_over(Content::Text(TextStyle::new("Title")), 0.0);
+    for (name, p) in [("plain", plain), ("busy", busy)] {
+        let started = Instant::now();
+        let export = Export::start(tools(), p.clone(), p.canvas(), folder("fast").join("out.mp4"));
+        assert_eq!(wait(&export), Outcome::Done);
+        let spent = started.elapsed().as_secs_f64();
+        println!("{name}: {:.0} s of 1080p in {spent:.1} s, {:.1}x", p.total(), p.total() / spent);
     }
 }

@@ -2,15 +2,19 @@
 
 use crate::export::{Export, Outcome};
 use crate::ffmpeg::Tools;
+use crate::inspector::{self, Inspector};
 use crate::lang::{Lang, Text};
-use crate::model::{Aspect, Edge, History, Media, Project, limit_short_side};
+use crate::model::{
+    Content, Edge, History, Kind, Media, NEW_STILL, Project, TextStyle, limit_short_side,
+};
 use crate::player::Player;
 use crate::previews::Previews;
+use crate::stage::{self, Stage};
 use crate::store::{Settings, Store};
-use crate::theme;
+use crate::theme::{self, named};
 use crate::timeline::{self, Action, Timeline};
 use eframe::egui::{
-    self, Align, Align2, Color32, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke,
+    self, Align, Align2, Button, Color32, Key, Layout, Modifiers, Rect, RichText, Sense, Stroke,
     StrokeKind, UiBuilder, Vec2, pos2, vec2,
 };
 use egui_phosphor::regular as icon;
@@ -20,15 +24,27 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 const INSTALL_COMMAND: &str = "winget install Gyan.FFmpeg.Essentials --version 9.0.2";
-const VIDEO_TYPES: [&str; 14] = [
+const VIDEO_TYPES: &[&str] = &[
     "mp4", "mov", "mkv", "avi", "webm", "m4v", "wmv", "flv", "mts", "m2ts", "ts", "mpg", "mpeg",
     "3gp",
 ];
+const IMAGE_TYPES: &[&str] =
+    &["jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff", "heic", "avif"];
+const SOUND_TYPES: &[&str] = &["mp3", "wav", "m4a", "aac", "flac", "ogg", "opus", "wma"];
+
+/// Where new files go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The end of the main lane. Sound files still go to a sound lane.
+    Main,
+    OnTop,
+    Sound,
+}
 
 /// Results from background threads.
 enum Message {
-    Picked(Option<Vec<PathBuf>>),
-    Probed(Vec<(PathBuf, Option<Media>)>),
+    Picked(Place, Option<Vec<PathBuf>>),
+    Probed(Place, Vec<(PathBuf, Option<Media>)>),
     SaveTo(Option<PathBuf>, (u32, u32)),
 }
 
@@ -57,10 +73,13 @@ pub struct CutDesk {
     player: Player,
     previews: Option<Previews>,
     timeline: Timeline,
+    stage: Stage,
+    inspector: Inspector,
     /// The project before a drag began, so the whole drag becomes one undo step.
     before_trim: Option<Project>,
-    before_volume: Option<Project>,
-    /// Continue playing once the playhead is let go.
+    /// The same for sliders, typing, and moving clips in the picture.
+    before_change: Option<Project>,
+    /// Continue playing once the playhead or slider is let go.
     resume: bool,
     missing: HashSet<PathBuf>,
     dialog: Dialog,
@@ -91,8 +110,10 @@ impl CutDesk {
             history: History::default(),
             selected: None,
             timeline: Timeline::default(),
+            stage: Stage::default(),
+            inspector: Inspector::default(),
             before_trim: None,
-            before_volume: None,
+            before_change: None,
             resume: false,
             missing: HashSet::new(),
             dialog: Dialog::None,
@@ -110,8 +131,17 @@ impl CutDesk {
         &self.project
     }
 
+    pub fn selected(&self) -> Option<u64> {
+        self.selected
+    }
+
     pub fn player(&self) -> &Player {
         &self.player
+    }
+
+    /// Where the picture is on screen.
+    pub fn frame(&self) -> Rect {
+        self.stage.frame
     }
 
     /// True when all pictures on screen are ready. Used by tests.
@@ -136,9 +166,30 @@ impl CutDesk {
 
     /// Makes a change that can be undone.
     fn edit(&mut self, change: impl FnOnce(&mut Project)) {
+        self.finish_change();
         let before = self.project.clone();
         change(&mut self.project);
         self.finish_edit(before);
+    }
+
+    /// Call after something may have changed the project directly. A row of small changes, such
+    /// as moving a slider, becomes one undo step when [`Self::finish_change`] is called.
+    fn note_change(&mut self, before: Project) {
+        if before == self.project {
+            return;
+        }
+        self.resume |= self.player.is_playing();
+        self.player.refresh(&self.project);
+        self.before_change.get_or_insert(before);
+    }
+
+    fn finish_change(&mut self) {
+        if let Some(before) = self.before_change.take() {
+            self.finish_edit(before);
+            if std::mem::take(&mut self.resume) {
+                self.player.play(&self.project);
+            }
+        }
     }
 
     fn finish_edit(&mut self, before: Project) {
@@ -164,11 +215,13 @@ impl CutDesk {
     }
 
     fn check_missing(&mut self) {
-        let paths: HashSet<&PathBuf> = self.project.clips.iter().map(|c| &c.media.path).collect();
-        self.missing = paths.into_iter().filter(|p| !p.is_file()).cloned().collect();
+        let paths: HashSet<PathBuf> =
+            self.project.clips().filter_map(|c| c.media()).map(|m| m.path.clone()).collect();
+        self.missing = paths.into_iter().filter(|p| !p.is_file()).collect();
     }
 
     fn undo(&mut self) {
+        self.finish_change();
         if self.history.undo(&mut self.project) {
             self.project_changed();
         }
@@ -182,33 +235,61 @@ impl CutDesk {
 
     fn cut(&mut self) {
         let time = self.player.position();
+        let Some(target) = self.project.cut_target(self.selected, time) else { return };
         let mut right = None;
-        self.edit(|p| right = p.split(time));
+        self.edit(|p| right = p.split(target, time));
         if right.is_some() {
             self.selected = right;
         }
     }
 
-    fn delete_selected(&mut self) {
-        if let Some(id) = self.selected.take() {
-            // Keep the picture steady: go to where the deleted clip began if we were inside it.
-            if let Some(index) = self.project.index_of(id) {
-                let start = self.project.start_of(index);
-                let length = self.project.clips[index].len();
-                let position = self.player.position();
-                if position > start {
-                    let target = if position < start + length { start } else { position - length };
-                    self.player.seek(&self.project, target);
-                }
-            }
-            self.edit(|p| p.remove(id));
+    fn copy_selected(&mut self) {
+        if let Some(id) = self.selected {
+            let mut copy = None;
+            self.edit(|p| copy = p.duplicate(id));
+            self.selected = copy.or(self.selected);
         }
+    }
+
+    fn delete_selected(&mut self) {
+        let Some(id) = self.selected.take() else { return };
+        // Keep the picture steady: stay at the same moment of what remains.
+        if let Some((crate::model::Lane::Main, index)) = self.project.spot(id) {
+            let start = self.project.main_start(index);
+            let length = self.project.main[index].len();
+            let position = self.player.position();
+            if position > start {
+                let target = if position < start + length { start } else { position - length };
+                self.player.seek(&self.project, target);
+            }
+        }
+        self.edit(|p| p.remove(id));
     }
 
     fn start_over(&mut self) {
         self.player.pause();
-        self.edit(|p| p.clips.clear());
+        self.edit(|p| {
+            p.main.clear();
+            p.over.clear();
+            p.sound.clear();
+        });
         self.notify(self.text().cleared.to_owned());
+    }
+
+    /// Where something new begins: at the playhead, unless that is the very end.
+    fn insert_time(&self) -> f64 {
+        let (position, total) = (self.player.position(), self.project.total());
+        if position > total - 0.2 { (total - NEW_STILL).max(0.0) } else { position }
+    }
+
+    fn add_text(&mut self) {
+        self.player.pause();
+        let (at, text) = (self.insert_time(), self.text().new_text);
+        let mut id = 0;
+        self.edit(|p| id = p.add_over(Content::Text(TextStyle::new(text)), at));
+        self.selected = Some(id);
+        self.inspector.edit_text();
+        self.player.seek(&self.project, at);
     }
 
     fn toggle_play(&mut self) {
@@ -220,11 +301,8 @@ impl CutDesk {
     }
 
     fn step_frames(&mut self, frames: f64) {
-        let position = self.player.position();
-        if let Some((i, _)) = self.project.locate(position) {
-            let frame = 1.0 / self.project.clips[i].media.fps.value();
-            self.player.seek(&self.project, position + frames * frame);
-        }
+        let frame = 1.0 / self.project.fps().value();
+        self.player.seek(&self.project, self.player.position() + frames * frame);
     }
 
     fn act(&mut self, action: Action) {
@@ -240,15 +318,20 @@ impl CutDesk {
             }
             Action::Select(id) => self.selected = id,
             Action::TrimStarted => {
+                self.finish_change();
                 self.player.pause();
                 self.before_trim = Some(self.project.clone());
             }
             Action::Trim { id, edge, source_time } => {
+                // Always start from the state before the drag, so dragging back undoes it all.
+                if let Some(before) = &self.before_trim {
+                    self.project = before.clone();
+                }
                 self.project.trim(id, edge, source_time);
-                if let Some(clip) = self.project.get(id) {
-                    let frame = 1.0 / clip.media.fps.value();
-                    let time = if edge == Edge::Start { clip.start } else { clip.end - frame };
-                    self.player.show_source_frame(&self.project, &clip.media, time);
+                if let Some(clip) = self.project.get(id).filter(|c| !c.is_sound()) {
+                    let time = if edge == Edge::Start { clip.start } else { clip.end };
+                    let last_frame = clip.end - clip.speed / Self::frame_rate(clip);
+                    self.player.show_source_frame(&self.project, id, time.min(last_frame));
                 }
             }
             Action::TrimDone { id, edge } => {
@@ -256,33 +339,46 @@ impl CutDesk {
                     self.finish_edit(before);
                 }
                 // Leave the playhead at the edge that was just adjusted.
-                if let Some(index) = self.project.index_of(id) {
-                    let clip = &self.project.clips[index];
-                    let frame = 1.0 / clip.media.fps.value();
-                    let inside = if edge == Edge::Start { 0.0 } else { clip.len() - frame };
-                    self.player.seek(&self.project, self.project.start_of(index) + inside);
+                if let (Some(start), Some(clip)) = (self.project.start_of(id), self.project.get(id))
+                    && !clip.is_sound()
+                {
+                    let last_frame = clip.len() - 1.0 / Self::frame_rate(clip);
+                    let inside = if edge == Edge::Start { 0.0 } else { last_frame };
+                    self.player.seek(&self.project, start + inside);
                 }
             }
-            Action::Move { from, to } => self.edit(|p| p.move_clip(from, to)),
+            Action::Move { id, target } => self.edit(|p| p.move_clip(id, target)),
+            Action::EditText(_) => self.inspector.edit_text(),
+            Action::AddOnTop => self.pick_files(Place::OnTop),
+            Action::AddSound => self.pick_files(Place::Sound),
         }
+    }
+
+    fn frame_rate(clip: &crate::model::Clip) -> f64 {
+        clip.media().map_or(30.0, |m| m.fps.value())
     }
 
     // ---- Files ----
 
-    fn pick_videos(&mut self) {
+    fn pick_files(&mut self, place: Place) {
         if self.file_dialog_open {
             return;
         }
         self.file_dialog_open = true;
+        let types = match place {
+            Place::Main => [VIDEO_TYPES, IMAGE_TYPES, SOUND_TYPES].concat(),
+            Place::OnTop => [VIDEO_TYPES, IMAGE_TYPES].concat(),
+            Place::Sound => [SOUND_TYPES, VIDEO_TYPES].concat(),
+        };
         let (tx, ctx) = (self.messages.0.clone(), self.ctx.clone());
         std::thread::spawn(move || {
-            let files = rfd::FileDialog::new().add_filter("Video", &VIDEO_TYPES).pick_files();
-            let _ = tx.send(Message::Picked(files));
+            let files = rfd::FileDialog::new().add_filter("Media", &types).pick_files();
+            let _ = tx.send(Message::Picked(place, files));
             ctx.request_repaint();
         });
     }
 
-    pub fn import(&mut self, paths: Vec<PathBuf>) {
+    pub fn import(&mut self, paths: Vec<PathBuf>, place: Place) {
         let Some(tools) = self.tools.clone() else { return };
         if paths.is_empty() {
             return;
@@ -297,20 +393,22 @@ impl CutDesk {
                     (path, media)
                 })
                 .collect();
-            let _ = tx.send(Message::Probed(probed));
+            let _ = tx.send(Message::Probed(place, probed));
             ctx.request_repaint();
         });
     }
 
     fn pick_export_path(&mut self, size: (u32, u32)) {
-        let Some(first) = self.project.clips.first().filter(|_| !self.file_dialog_open) else {
+        if self.file_dialog_open {
             return;
-        };
+        }
         self.file_dialog_open = true;
+        let first = self.project.clips().find_map(|c| c.media());
+        let name = first.map_or_else(|| "movie".to_owned(), |m| m.name());
         let mut dialog = rfd::FileDialog::new()
             .add_filter("MP4", &["mp4"])
-            .set_file_name(format!("{}_edited.mp4", first.media.name()));
-        if let Some(folder) = first.media.path.parent() {
+            .set_file_name(format!("{name}_edited.mp4"));
+        if let Some(folder) = first.and_then(|m| m.path.parent()) {
             dialog = dialog.set_directory(folder);
         }
         let (tx, ctx) = (self.messages.0.clone(), self.ctx.clone());
@@ -334,7 +432,7 @@ impl CutDesk {
             (Ok(a), Ok(b)) => a == b,
             _ => a == b,
         };
-        if self.project.clips.iter().any(|c| same(&c.media.path, &path)) {
+        if self.project.clips().filter_map(|c| c.media()).any(|m| same(&m.path, &path)) {
             self.alert(self.text().cannot_replace_source.to_owned());
             return;
         }
@@ -345,13 +443,13 @@ impl CutDesk {
     fn receive_messages(&mut self) {
         while let Ok(message) = self.messages.1.try_recv() {
             match message {
-                Message::Picked(files) => {
+                Message::Picked(place, files) => {
                     self.file_dialog_open = false;
-                    self.import(files.unwrap_or_default());
+                    self.import(files.unwrap_or_default(), place);
                 }
-                Message::Probed(probed) => {
+                Message::Probed(place, probed) => {
                     self.importing -= 1;
-                    self.add_probed(probed);
+                    self.add_probed(probed, place);
                 }
                 Message::SaveTo(path, size) => {
                     self.file_dialog_open = false;
@@ -363,20 +461,44 @@ impl CutDesk {
         }
     }
 
-    fn add_probed(&mut self, probed: Vec<(PathBuf, Option<Media>)>) {
-        let rejected: Vec<String> = probed
-            .iter()
-            .filter(|(_, media)| media.is_none())
-            .map(|(path, _)| path.file_name().unwrap_or_default().to_string_lossy().into_owned())
-            .collect();
-        let added: Vec<Media> = probed.into_iter().filter_map(|(_, media)| media).collect();
+    fn add_probed(&mut self, probed: Vec<(PathBuf, Option<Media>)>, place: Place) {
+        let mut rejected = Vec::new();
+        let mut added = Vec::new();
+        for (path, media) in probed {
+            match media {
+                Some(media) if place != Place::Sound || media.has_audio => added.push(media),
+                _ => rejected.push(file_name(&path)),
+            }
+        }
         if !added.is_empty() {
+            let was_empty = self.project.is_empty();
+            let at = self.insert_time();
+            let mut last = None;
             self.edit(|p| {
-                for media in added {
-                    p.append(media);
+                let mut sound_at = at;
+                for mut media in added {
+                    if place == Place::Sound {
+                        media.kind = Kind::Sound;
+                    }
+                    last = Some(if media.kind == Kind::Sound {
+                        // Several songs play one after the other.
+                        let start = sound_at;
+                        sound_at += media.duration;
+                        p.add_sound(media, start)
+                    } else if place == Place::OnTop {
+                        p.add_over(Content::Media(media.into()), at)
+                    } else {
+                        p.append(media)
+                    });
                 }
             });
-            self.timeline.show_all();
+            if place != Place::Main {
+                self.selected = last;
+            }
+            if was_empty || place == Place::Main {
+                self.timeline.show_all();
+            }
+            self.player.seek(&self.project, if was_empty { 0.0 } else { self.player.position() });
         }
         if !rejected.is_empty() {
             self.alert(self.text().not_a_video.replace("{name}", &rejected.join(", ")));
@@ -412,7 +534,7 @@ impl CutDesk {
                 let dropped: Vec<PathBuf> = ui.input(|i| {
                     i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect()
                 });
-                self.import(dropped);
+                self.import(dropped, Place::Main);
             }
             if self.project.is_empty() {
                 self.welcome_screen(ui);
@@ -423,16 +545,24 @@ impl CutDesk {
                 self.drop_overlay(ui);
             }
             self.dialogs(ui);
+            // Letting go of the mouse or leaving a text box completes a change.
+            let busy = ui.input(|i| i.pointer.any_down()) || ui.ctx().text_edit_focused();
+            if !busy {
+                self.finish_change();
+            }
         }
         self.show_toast(ui);
         self.guard_close(ui);
     }
 
     fn shortcuts(&mut self, ui: &egui::Ui) {
+        if ui.ctx().text_edit_focused() {
+            return;
+        }
         const REDO: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
         let pressed = |modifiers, key| ui.input_mut(|i| i.consume_key(modifiers, key));
         if pressed(Modifiers::COMMAND, Key::O) {
-            self.pick_videos();
+            self.pick_files(Place::Main);
         }
         if pressed(REDO, Key::Z) || pressed(Modifiers::COMMAND, Key::Y) {
             self.redo();
@@ -445,6 +575,15 @@ impl CutDesk {
         }
         if pressed(Modifiers::COMMAND, Key::E) {
             self.open_export();
+        }
+        if pressed(Modifiers::COMMAND, Key::D) {
+            self.copy_selected();
+        }
+        if pressed(Modifiers::NONE, Key::T) {
+            self.add_text();
+        }
+        if pressed(Modifiers::NONE, Key::Escape) {
+            self.selected = None;
         }
         if pressed(Modifiers::NONE, Key::Space) {
             self.toggle_play();
@@ -470,6 +609,7 @@ impl CutDesk {
     }
 
     fn open_export(&mut self) {
+        self.finish_change();
         self.player.pause();
         self.check_missing();
         if self.missing.is_empty() {
@@ -484,6 +624,7 @@ impl CutDesk {
         let mut chosen = self.settings.lang;
         egui::ComboBox::from_id_salt("language")
             .selected_text(label)
+            .width(60.0)
             .show_ui(ui, |ui| {
                 for lang in Lang::ALL {
                     ui.selectable_value(&mut chosen, lang, lang.name());
@@ -544,42 +685,64 @@ impl CutDesk {
             .on_hover_text("Ctrl+O")
             .clicked()
         {
-            self.pick_videos();
+            self.pick_files(Place::Main);
         }
     }
 
     fn editor(&mut self, ui: &mut egui::Ui) {
         let bar = |x, y| egui::Frame::new().fill(theme::DESK).inner_margin(egui::Margin::symmetric(x, y));
         egui::Panel::top("top").frame(bar(14, 9)).show(ui, |ui| self.top_bar(ui));
+        egui::Panel::right("inspector")
+            .frame(bar(14, 12))
+            .show_separator_line(false)
+            .resizable(false)
+            .exact_size(inspector::WIDTH)
+            .show(ui, |ui| self.inspector(ui));
+        // Every lane stays visible as long as there is room for it.
+        let height = timeline::full_height(&self.project).min(ui.available_height() * 0.5);
         egui::Panel::bottom("timeline")
             .frame(egui::Frame::new().fill(theme::MAT))
             .show_separator_line(false)
+            .resizable(false)
+            .exact_size(height)
             .show(ui, |ui| self.timeline(ui));
         egui::Panel::bottom("controls")
             .frame(bar(14, 8))
             .show_separator_line(false)
             .show(ui, |ui| self.controls(ui));
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::SHADE).inner_margin(14))
+            .frame(egui::Frame::new().fill(theme::SHADE))
             .show(ui, |ui| self.preview(ui));
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         let t = self.text();
         ui.horizontal(|ui| {
-            if ui
-                .button(format!("{}  {}", icon::PLUS, t.add_video))
-                .on_hover_text("Ctrl+O")
-                .clicked()
-            {
-                self.pick_videos();
+            ui.spacing_mut().button_padding.x = 10.0;
+            ui.label(RichText::new(t.add).color(theme::INK_SOFT));
+            let clip = ui.button(format!("{}  {}", icon::FILM_STRIP, t.add_clip));
+            if clip.on_hover_text("Ctrl+O").clicked() {
+                self.pick_files(Place::Main);
             }
-            let undo = egui::Button::new(icon::ARROW_U_UP_LEFT).min_size(vec2(38.0, 0.0));
+            let on_top = ui.button(format!("{}  {}", icon::PICTURE_IN_PICTURE, t.add_on_top));
+            if on_top.on_hover_text(t.add_on_top_hint).clicked() {
+                self.pick_files(Place::OnTop);
+            }
+            let text = ui.button(format!("{}  {}", icon::TEXT_T, t.add_text));
+            if text.on_hover_text("T").clicked() {
+                self.add_text();
+            }
+            if ui.button(format!("{}  {}", icon::MUSIC_NOTES, t.add_sound)).clicked() {
+                self.pick_files(Place::Sound);
+            }
+            ui.add_space(8.0);
+            let undo = Button::new(icon::ARROW_U_UP_LEFT).min_size(vec2(36.0, 0.0));
+            let can_undo = self.history.can_undo() || self.before_change.is_some();
             let hint = format!("{}  (Ctrl+Z)", t.undo);
-            if named(ui.add_enabled(self.history.can_undo(), undo), t.undo, &hint).clicked() {
+            if named(ui.add_enabled(can_undo, undo), t.undo, &hint).clicked() {
                 self.undo();
             }
-            let redo = egui::Button::new(icon::ARROW_U_UP_RIGHT).min_size(vec2(38.0, 0.0));
+            let redo = Button::new(icon::ARROW_U_UP_RIGHT).min_size(vec2(36.0, 0.0));
             let hint = format!("{}  (Ctrl+Y)", t.redo);
             if named(ui.add_enabled(self.history.can_redo(), redo), t.redo, &hint).clicked() {
                 self.redo();
@@ -588,8 +751,7 @@ impl CutDesk {
                 self.start_over();
             }
             if self.importing > 0 {
-                ui.spinner();
-                ui.label(t.reading);
+                ui.spinner().on_hover_text(t.reading);
             }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -597,49 +759,49 @@ impl CutDesk {
                 if theme::primary_button(ui, export).on_hover_text("Ctrl+E").clicked() {
                     self.open_export();
                 }
-                let mut aspect = self.project.aspect;
-                egui::ComboBox::from_id_salt("shape")
-                    .selected_text(format!("{}  {}", icon::FRAME_CORNERS, t.aspect(aspect)))
-                    .width(170.0)
-                    .show_ui(ui, |ui| {
-                        for option in Aspect::ALL {
-                            ui.selectable_value(&mut aspect, option, t.aspect(option));
-                        }
-                    })
-                    .response
-                    .on_hover_text(t.shape);
-                if aspect != self.project.aspect {
-                    self.edit(|p| p.aspect = aspect);
-                }
                 self.language_menu(ui);
             });
         });
     }
 
     fn preview(&mut self, ui: &mut egui::Ui) {
-        let area = ui.available_rect_before_wrap();
-        let (w, h) = self.project.canvas();
-        let canvas = vec2(w as f32, h as f32);
-        let scale = (area.width() / canvas.x).min(area.height() / canvas.y).max(0.0);
-        let picture = Rect::from_center_size(area.center(), canvas * scale);
-        ui.painter().rect_filled(picture, 0, Color32::BLACK);
-        if let Some(texture) = self.player.texture() {
-            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            ui.painter().image(texture.id(), picture, uv, Color32::WHITE);
-        }
-        let here = self.project.locate(self.player.position()).map(|(i, _)| i);
-        if here.is_some_and(|i| self.missing.contains(&self.project.clips[i].media.path)) {
+        let time = self.player.position();
+        let texture = self.player.texture().map(|t| t.id());
+        let actions = self.stage.show(ui, &self.project, self.selected, time, texture);
+        let lost = self
+            .project
+            .visible_at(time)
+            .iter()
+            .any(|c| c.media().is_some_and(|m| self.missing.contains(&m.path)));
+        if lost {
             ui.painter().text(
-                picture.center(),
+                self.stage.frame.center(),
                 Align2::CENTER_CENTER,
                 format!("{}  {}", icon::WARNING, self.text().file_missing),
                 theme::regular(17.0),
                 theme::ALERT,
             );
         }
-        if ui.interact(picture, ui.scope_id().with("picture"), Sense::click()).clicked() {
-            self.toggle_play();
+        for action in actions {
+            match action {
+                stage::Action::Select(id) => self.selected = id,
+                stage::Action::Change { id, look } => {
+                    self.player.pause();
+                    let before = self.project.clone();
+                    if let Some(clip) = self.project.get_mut(id) {
+                        clip.look = look;
+                    }
+                    self.note_change(before);
+                }
+            }
         }
+    }
+
+    fn inspector(&mut self, ui: &mut egui::Ui) {
+        let before = self.project.clone();
+        let t = self.text();
+        self.inspector.show(ui, &mut self.project, &mut self.selected, t);
+        self.note_change(before);
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
@@ -660,8 +822,8 @@ impl CutDesk {
 
     fn clip_controls(&mut self, ui: &mut egui::Ui) {
         let t = self.text();
-        let cut = egui::Button::new(format!("{}  {}", icon::SCISSORS, t.cut));
-        let can_cut = self.project.can_split(self.player.position());
+        let cut = Button::new(format!("{}  {}", icon::SCISSORS, t.cut));
+        let can_cut = self.project.cut_target(self.selected, self.player.position()).is_some();
         if ui
             .add_enabled(can_cut, cut)
             .on_hover_text(format!("{}  (S)", t.cut_hint))
@@ -670,7 +832,16 @@ impl CutDesk {
         {
             self.cut();
         }
-        let delete = egui::Button::new(format!("{}  {}", icon::TRASH, t.delete));
+        let copy = Button::new(format!("{}  {}", icon::COPY, t.copy));
+        if ui
+            .add_enabled(self.selected.is_some(), copy)
+            .on_hover_text(format!("{}  (Ctrl+D)", t.copy_hint))
+            .on_disabled_hover_text(t.select_first)
+            .clicked()
+        {
+            self.copy_selected();
+        }
+        let delete = Button::new(format!("{}  {}", icon::TRASH, t.delete));
         if ui
             .add_enabled(self.selected.is_some(), delete)
             .on_hover_text(format!("{}  (Delete)", t.delete_hint))
@@ -679,39 +850,6 @@ impl CutDesk {
         {
             self.delete_selected();
         }
-
-        let Some(clip) = self.selected.and_then(|id| self.project.get(id)) else { return };
-        if !clip.media.has_audio {
-            return;
-        }
-        let (id, mut volume) = (clip.id, clip.volume);
-        ui.add_space(6.0);
-        let (symbol, hint) = if volume > 0.0 {
-            (icon::SPEAKER_HIGH, t.mute)
-        } else {
-            (icon::SPEAKER_SLASH, t.unmute)
-        };
-        if named(ui.button(symbol), hint, hint).clicked() {
-            let target = if volume > 0.0 { 0.0 } else { 1.0 };
-            self.edit(|p| set_volume(p, id, target));
-            return;
-        }
-        ui.spacing_mut().slider_width = 100.0;
-        let slider = egui::Slider::new(&mut volume, 0.0..=2.0).step_by(0.05).show_value(false);
-        let slider = ui.add(slider).on_hover_text(t.volume);
-        if slider.changed() {
-            if self.before_volume.is_none() {
-                self.before_volume = Some(self.project.clone());
-            }
-            set_volume(&mut self.project, id, volume);
-        }
-        // Dragging counts as one change, applied when the mouse is released.
-        if !slider.dragged()
-            && let Some(before) = self.before_volume.take()
-        {
-            self.finish_edit(before);
-        }
-        ui.label(RichText::new(format!("{:.0}%", volume * 100.0)).color(theme::INK_SOFT));
     }
 
     fn play_controls(&mut self, ui: &mut egui::Ui) {
@@ -723,7 +861,7 @@ impl CutDesk {
         }
         let (symbol, name) =
             if self.player.is_playing() { (icon::PAUSE, t.pause) } else { (icon::PLAY, t.play) };
-        let button = egui::Button::new(RichText::new(symbol).size(20.0)).min_size(vec2(54.0, 38.0));
+        let button = Button::new(RichText::new(symbol).size(20.0)).min_size(vec2(54.0, 38.0));
         if named(ui.add(button), name, &format!("{name}  (Space)")).clicked() {
             self.toggle_play();
         }
@@ -850,7 +988,7 @@ impl CutDesk {
                         let mark = if chosen { icon::RADIO_BUTTON } else { icon::CIRCLE };
                         let label = format!("{mark}  {name}");
                         let edge = if chosen { theme::BLADE } else { theme::RAISED };
-                        let row = egui::Button::new(label)
+                        let row = Button::new(label)
                             .right_text(
                                 RichText::new(format!("{} x {}", option.0, option.1))
                                     .color(theme::INK_SOFT),
@@ -985,21 +1123,6 @@ impl eframe::App for CutDesk {
         // Stops a running export and removes its unfinished file.
         self.dialog = Dialog::None;
     }
-}
-
-fn set_volume(project: &mut Project, id: u64, volume: f32) {
-    if let Some(clip) = project.clips.iter_mut().find(|c| c.id == id) {
-        clip.volume = volume;
-    }
-}
-
-/// Gives an icon button a name for screen readers, and a tooltip.
-fn named(response: egui::Response, name: &str, hint: &str) -> egui::Response {
-    let enabled = response.enabled();
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, enabled, name)
-    });
-    response.on_hover_text(hint)
 }
 
 /// A row of dialog buttons, the main one at the right.

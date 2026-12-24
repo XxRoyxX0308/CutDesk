@@ -18,6 +18,10 @@ pub const MAT_INK: Color32 = Color32::from_rgb(0xB9, 0xD6, 0xCB);
 pub const CLIP: Color32 = Color32::from_rgb(0x0F, 0x2B, 0x23);
 pub const WAVE: Color32 = Color32::from_rgb(0x7F, 0xBF, 0xA8);
 
+/// Text clips look like strips of masking tape.
+pub const TAPE: Color32 = Color32::from_rgb(0xE2, 0xD3, 0xAC);
+pub const TAPE_INK: Color32 = Color32::from_rgb(0x2E, 0x27, 0x16);
+
 pub const BLADE: Color32 = Color32::from_rgb(0xFF, 0xCF, 0x24);
 pub const BLADE_HOVER: Color32 = Color32::from_rgb(0xFF, 0xDC, 0x5C);
 pub const ON_BLADE: Color32 = Color32::from_rgb(0x24, 0x1D, 0x00);
@@ -126,6 +130,13 @@ pub fn primary_button(ui: &mut egui::Ui, text: impl Into<String>) -> egui::Respo
         ui.add(egui::Button::new(text).min_size(egui::vec2(0.0, 34.0)))
     })
     .inner
+}
+
+/// Gives an icon button a name for screen readers, and a tooltip.
+pub fn named(response: egui::Response, name: &str, hint: &str) -> egui::Response {
+    let enabled = response.enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    response.on_hover_text(hint)
 }
 
 /// Paints the grid of a cutting mat, lined up so that a line passes through `origin`.

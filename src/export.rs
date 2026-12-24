@@ -1,6 +1,6 @@
 //! Writes the timeline to an MP4 file in the background.
 
-use crate::ffmpeg::{FrameSpec, Pixels, Tools};
+use crate::ffmpeg::{Pixels, Tools};
 use crate::model::Project;
 use crate::render;
 use std::io::{Read, Write};
@@ -152,7 +152,6 @@ fn write_file(
     let report = |done: f64| shared.progress.store((done * 1000.0) as u32, Relaxed);
     let running = || !shared.cancel.load(Relaxed);
     let fps = project.fps();
-    let clips = &project.clips;
 
     // Work in temporary files next to the target. The real name appears only once it is complete.
     let sound = TempFile(path.with_extension("cutdesk-sound.m4a"));
@@ -163,9 +162,9 @@ fn write_file(
         .args(["-c:a", "aac", "-b:a", "192k"])
         .arg(&sound.0);
     let mut encoder = Encoder::spawn(cmd)?;
-    let total = render::sample_count(clips, fps, RATE).max(1);
+    let total = render::sample_count(project, fps, RATE).max(1);
     let mut done = 0;
-    render::audio(tools, clips, fps, RATE, |block| {
+    render::audio(tools, project, fps, RATE, 0, |block| {
         done += (block.len() / render::CHANNELS) as u64;
         report(done as f64 / total as f64 * SOUND_SHARE);
         let bytes: Vec<u8> = block.iter().flat_map(|s| s.to_le_bytes()).collect();
@@ -187,9 +186,8 @@ fn write_file(
         .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-movflags", "+faststart"])
         .arg(&picture.0);
     let mut encoder = Encoder::spawn(cmd)?;
-    let total = render::frame_count(clips, fps).max(1);
-    let spec = FrameSpec { width, height, pixels: Pixels::Yuv420 };
-    render::video(tools, clips, fps, spec, |number, frame| {
+    let total = render::frame_count(project, fps).max(1);
+    render::video(tools, project, fps, (width, height), Pixels::Yuv420, 0, |number, frame| {
         report(SOUND_SHARE + (number + 1) as f64 / total as f64 * (0.99 - SOUND_SHARE));
         running() && encoder.write(frame)
     });

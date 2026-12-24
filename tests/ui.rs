@@ -4,17 +4,25 @@
 mod common;
 
 use common::{folder, media, tools};
-use cutdesk::app::CutDesk;
+use cutdesk::app::{CutDesk, Place};
 use cutdesk::lang::Lang;
+use cutdesk::model::{Backdrop, Clip, Project};
 use cutdesk::store::Store;
-use eframe::egui::{Event, Role, Key, Modifiers, PointerButton, Pos2, pos2, vec2};
+use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Role, Vec2, pos2, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+const SIZE: Vec2 = vec2(1320.0, 840.0);
+/// The test window has an empty margin around its contents.
+const MARGIN: f32 = 8.0;
+const TIMELINE: f32 = SIZE.x - MARGIN * 2.0 - cutdesk::inspector::WIDTH;
+
 struct Window {
     harness: Harness<'static, Option<CutDesk>>,
     dir: PathBuf,
+    /// Timeline points per second, fixed at the last import.
+    zoom: f32,
 }
 
 impl Window {
@@ -24,7 +32,7 @@ impl Window {
 
     fn open_in(dir: PathBuf, with_ffmpeg: bool) -> Window {
         let store_dir = dir.clone();
-        let mut harness = Harness::builder().with_size([1180.0, 760.0]).wgpu().build_ui_state(
+        let mut harness = Harness::builder().with_size(SIZE).wgpu().build_ui_state(
             move |ui, app: &mut Option<CutDesk>| match app {
                 Some(app) => app.draw(ui),
                 // Fonts take effect on the next frame, so draw nothing on the first one.
@@ -37,24 +45,38 @@ impl Window {
             None,
         );
         harness.run_steps(3);
-        Window { harness, dir }
+        let mut window = Window { harness, dir, zoom: 1.0 };
+        window.measure();
+        window
     }
 
     fn with_clips(name: &str, paths: &[&Path]) -> Window {
         let mut window = Window::open(name);
-        window.import(paths);
+        window.import(paths, Place::Main);
         window
+    }
+
+    fn measure(&mut self) {
+        let total = self.project().total().max(1.0) as f32;
+        self.zoom = ((TIMELINE - 60.0) / total).min(120.0);
     }
 
     fn app(&mut self) -> &mut CutDesk {
         self.harness.state_mut().as_mut().unwrap()
     }
 
-    fn import(&mut self, paths: &[&Path]) {
-        let before = self.lengths().len();
+    fn project(&mut self) -> &Project {
+        self.app().project()
+    }
+
+    fn import(&mut self, paths: &[&Path], place: Place) {
+        let before = self.project().clips().count();
         let paths = paths.iter().map(|p| p.to_path_buf()).collect();
-        self.app().import(paths);
-        self.wait_for("import", |w| w.lengths().len() > before);
+        self.app().import(paths, place);
+        self.wait_for("import", |w| w.project().clips().count() > before);
+        if place == Place::Main {
+            self.measure();
+        }
     }
 
     fn wait_for(&mut self, what: &str, mut done: impl FnMut(&mut Window) -> bool) {
@@ -73,9 +95,15 @@ impl Window {
         self.wait_for("pictures", |w| w.app().is_idle());
     }
 
+    /// Lengths of the clips on the main lane.
     fn lengths(&mut self) -> Vec<f64> {
         let round = |v: f64| (v * 100.0).round() / 100.0;
-        self.app().project().clips.iter().map(|c| round(c.len())).collect()
+        self.project().main.iter().map(|c| round(c.len())).collect()
+    }
+
+    fn selected(&mut self) -> Clip {
+        let id = self.app().selected().expect("something is selected");
+        self.project().get(id).unwrap().clone()
     }
 
     fn position(&mut self) -> f64 {
@@ -123,12 +151,32 @@ impl Window {
         self.harness.run_steps(3);
     }
 
-    /// The screen position of a time on the timeline, when everything is shown.
+    /// Middle of a lane on screen: 0 is the main lane, 1 the first one above it, -1 the first
+    /// sound lane. One more than there are is the empty lane at that side.
+    fn lane_y(&mut self, lane: i32) -> f32 {
+        let sounds = self.project().sound.len() as f32;
+        // From the bottom: scroll bar, empty sound lane, sound lanes, main lane.
+        let main_bottom = SIZE.y - MARGIN - 15.0 - 33.0 - sounds * 43.0 - 5.0;
+        match lane {
+            0 => main_bottom - 40.0,
+            1.. => main_bottom - 80.0 - 5.0 - 19.0 - (lane - 1) as f32 * 43.0,
+            _ => main_bottom + 5.0 + 19.0 + (-lane - 1) as f32 * 43.0,
+        }
+    }
+
+    /// The screen position of a time on a lane.
+    fn on(&mut self, lane: i32, time: f64) -> Pos2 {
+        pos2(MARGIN + 20.0 + time as f32 * self.zoom, self.lane_y(lane))
+    }
+
     fn at(&mut self, time: f64) -> Pos2 {
-        let total = self.app().project().total() as f32;
-        // The test window has a margin of 8 on each side.
-        let zoom = ((1164.0 - 60.0) / total).min(120.0);
-        pos2(28.0 + time as f32 * zoom, 690.0)
+        self.on(0, time)
+    }
+
+    /// A point in the picture, from 0 to 1 in both directions.
+    fn in_picture(&mut self, x: f32, y: f32) -> Pos2 {
+        let frame = self.app().frame();
+        frame.min + vec2(x, y) * frame.size()
     }
 
     fn shot(&mut self, name: &str) {
@@ -139,32 +187,33 @@ impl Window {
     }
 }
 
+fn close(a: f32, b: f32, slack: f32) {
+    assert!((a - b).abs() < slack, "{a} is not {b}");
+}
+
 #[test]
 fn first_screen_and_language() {
     let chinese = Lang::TraditionalChinese.text();
     let mut w = Window::open("welcome");
     w.harness.get_by_label_contains("Choose videos");
-    w.shot("01-welcome-en");
     w.harness.get_by_role(Role::ComboBox).click();
     w.harness.run_steps(3);
     w.click(Lang::TraditionalChinese.name());
     w.harness.get_by_label_contains(chinese.choose_videos);
-    w.shot("02-welcome-zh");
+    w.shot("01-welcome");
     // The choice is remembered.
-    let mut again = Window::open_in(w.dir.clone(), true);
+    let again = Window::open_in(w.dir.clone(), true);
     again.harness.get_by_label_contains(chinese.choose_videos);
-    again.app().set_language(Lang::English);
 }
 
 #[test]
-fn cut_delete_undo_redo() {
+fn cut_copy_delete_undo_redo() {
     let m = media();
     let mut w = Window::with_clips("cut", &[&m.wide, &m.phone, &m.silent]);
     assert_eq!(w.lengths(), [6.0, 4.0, 3.0]);
     let at = w.at(2.0);
     w.click_at(at);
     assert!((w.position() - 2.0).abs() < 0.03, "{}", w.position());
-    w.shot("03-editor-en");
     w.key(Modifiers::NONE, Key::S);
     assert_eq!(w.lengths(), [2.0, 4.0, 4.0, 3.0]);
     w.key(Modifiers::NONE, Key::Delete);
@@ -174,20 +223,25 @@ fn cut_delete_undo_redo() {
     assert_eq!(w.lengths(), [6.0, 4.0, 3.0]);
     w.key(Modifiers::COMMAND, Key::Y);
     assert_eq!(w.lengths(), [2.0, 4.0, 4.0, 3.0]);
+    let at = w.at(1.0);
+    w.click_at(at);
+    w.key(Modifiers::COMMAND, Key::D);
+    assert_eq!(w.lengths(), [2.0, 2.0, 4.0, 4.0, 3.0]);
 
     // Reopening brings everything back.
     let mut again = Window::open_in(w.dir.clone(), true);
-    assert_eq!(again.lengths(), [2.0, 4.0, 4.0, 3.0]);
+    assert_eq!(again.lengths(), [2.0, 2.0, 4.0, 4.0, 3.0]);
 }
 
 #[test]
 fn dragging_edges_and_clips() {
     let m = media();
     let mut w = Window::with_clips("drag", &[&m.wide, &m.phone, &m.silent]);
-    // Pull the end of the first clip from 6 s to 4 s.
-    let (from, to) = (w.at(5.97), w.at(3.97));
-    w.hold(from, to);
-    w.shot("04-trimming");
+    // Pull the end of the first clip from 6 s to 4 s, too far at first.
+    let (from, far, to) = (w.at(5.97), w.at(2.0), w.at(3.97));
+    w.hold(from, far);
+    w.harness.event(Event::PointerMoved(to));
+    w.harness.step();
     w.button(to, false);
     w.harness.run_steps(3);
     assert!((w.lengths()[0] - 4.0).abs() < 0.05, "{:?}", w.lengths());
@@ -201,30 +255,172 @@ fn dragging_edges_and_clips() {
     w.key(Modifiers::COMMAND, Key::Z);
     // Carry the first clip behind the second.
     let (from, to) = (w.at(3.0), w.at(9.5));
-    w.hold(from, to);
-    w.shot("05-reordering");
-    w.button(to, false);
-    w.harness.run_steps(3);
+    w.drag(from, to);
     assert_eq!(w.lengths(), [4.0, 6.0, 3.0]);
 }
 
 #[test]
-fn volume_is_one_undo_step_and_mute_toggles() {
-    let mut w = Window::with_clips("volume", &[&media().wide]);
+fn putting_a_clip_on_top_and_sharing_the_frame() {
+    let m = media();
+    let mut w = Window::with_clips("on-top", &[&m.wide, &m.silent]);
+    // Carry the second clip up to the empty lane, over the first one.
+    let (from, to) = (w.at(7.5), w.on(1, 2.5));
+    w.hold(from, to);
+    w.shot("02-carrying-up");
+    w.button(to, false);
+    w.harness.run_steps(3);
+    assert_eq!(w.lengths(), [6.0]);
+    let clip = w.selected();
+    assert!((clip.at - 1.0).abs() < 0.1, "{}", clip.at);
+    assert!(clip.look.scale < 0.5);
+
+    let at = w.on(1, 2.0);
+    w.click_at(at);
+    w.shot("03-picture-in-picture");
+    w.click("Side by side");
+    assert_eq!((w.project().main[0].look.x, w.selected().look.x), (-0.25, 0.25));
+    w.shot("04-side-by-side");
+    w.key(Modifiers::COMMAND, Key::Z);
+    assert_eq!(w.project().main[0].look.x, 0.0);
+    // Back down again.
+    let (from, to) = (w.on(1, 2.0), w.at(5.5));
+    w.drag(from, to);
+    assert_eq!(w.lengths(), [6.0, 3.0]);
+    assert!(w.project().over.is_empty());
+}
+
+#[test]
+fn moving_resizing_and_turning_in_the_picture() {
+    let m = media();
+    let mut w = Window::with_clips("stage", &[&m.wide]);
+    w.import(&[&m.silent], Place::OnTop);
+    let before = w.selected().look;
+    // It starts in the lower right corner. Pull it to the left.
+    let (from, to) = (w.in_picture(0.8, 0.8), w.in_picture(0.4, 0.6));
+    w.drag(from, to);
+    let look = w.selected().look;
+    close(look.x, before.x - 0.4, 0.01);
+    close(look.y, before.y - 0.2, 0.02);
+    // Near the middle it snaps exactly to the middle.
+    let center = w.in_picture(0.5 + look.x, 0.5 + look.y);
+    let to = w.in_picture(0.505, 0.495);
+    w.drag(center, to);
+    assert_eq!((w.selected().look.x, w.selected().look.y), (0.0, 0.0));
+    // Pull a corner away from the middle to twice the distance.
+    let half = before.scale / 2.0;
+    let (from, to) = (w.in_picture(0.5 + half, 0.5 + half), w.in_picture(0.5 + half * 2.0, 0.5 + half * 2.0));
+    w.drag(from, to);
+    close(w.selected().look.scale, before.scale * 2.0, 0.02);
+    // Take the round handle above it a quarter of the way around.
+    let center = w.in_picture(0.5, 0.5);
+    let frame = w.app().frame();
+    let reach = frame.height() * before.scale + 28.0;
+    w.drag(center - vec2(0.0, reach), center + vec2(reach, 4.0));
+    assert_eq!(w.selected().look.rotation, 90.0);
+    w.shot("05-turned");
+    // Four drags, four undo steps.
+    for _ in 0..4 {
+        w.key(Modifiers::COMMAND, Key::Z);
+    }
+    assert_eq!(w.project().over[0][0].look, before);
+    // A click next to it picks the main clip, a click beside the picture picks nothing.
+    let at = w.in_picture(0.1, 0.1);
+    w.click_at(at);
+    let main = w.project().main[0].id;
+    assert_eq!(w.app().selected(), Some(main));
+}
+
+#[test]
+fn settings_panel() {
+    let m = media();
+    let mut w = Window::with_clips("panel", &[&m.wide, &m.phone]);
+    let at = w.at(8.0);
+    w.click_at(at);
+    // The phone video leaves room at the sides.
+    w.click("Movie settings");
+    assert_eq!(w.app().selected(), None);
+    w.click("Blurred copy");
+    assert_eq!(w.project().backdrop, Backdrop::Blur);
+    w.shot("06-movie-settings");
+    let at = w.at(8.0);
+    w.click_at(at);
+    w.click("Color");
+    w.click("Vivid");
+    assert!(w.selected().look.saturation > 0.0);
+    w.shot("07-color");
+    w.click("Speed & sound");
+    w.click("2x");
+    assert_eq!(w.lengths(), [6.0, 2.0]);
+    let slider = w.harness.get_by_label("Blend in").rect();
+    w.click_at(slider.center());
+    assert!(w.selected().blend > 0.5, "{}", w.selected().blend);
+    // A slider drag is one undo step.
+    let knob = w.harness.get_by_label("Volume").rect().center();
+    w.drag(knob, knob - vec2(30.0, 0.0));
+    let volume = w.selected().volume;
+    assert!(volume > 0.1 && volume < 0.9, "{volume}");
+    w.shot("08-speed-and-sound");
+    w.key(Modifiers::COMMAND, Key::Z);
+    assert_eq!(w.selected().volume, 1.0);
+    w.click("Place");
+    w.click("Upper left quarter");
+    close(w.selected().look.x, -0.25, 1e-4);
+    w.click("Speed & sound");
+    w.click("Separate the sound");
+    assert_eq!((w.selected().volume, w.project().sound.len()), (0.0, 1));
+}
+
+#[test]
+fn writing_text() {
+    let m = media();
+    let mut w = Window::with_clips("text", &[&m.wide]);
     let at = w.at(1.0);
     w.click_at(at);
-    let knob = w.harness.get_by_role(Role::Slider).rect().center();
-    w.drag(knob, knob - vec2(25.0, 0.0));
-    let volume = |w: &mut Window| w.app().project().clips[0].volume;
-    let lowered = volume(&mut w);
-    assert!(lowered > 0.2 && lowered < 0.8, "{lowered}");
-    w.click("Mute this clip");
-    assert_eq!(volume(&mut w), 0.0);
-    w.shot("13-muted");
-    w.key(Modifiers::COMMAND, Key::Z);
-    assert_eq!(volume(&mut w), lowered);
-    w.key(Modifiers::COMMAND, Key::Z);
-    assert_eq!(volume(&mut w), 1.0);
+    w.key(Modifiers::NONE, Key::T);
+    // The example text is selected, so typing replaces it. Letters are not shortcuts now.
+    w.harness.event(Event::Text("Sunday best".to_owned()));
+    w.harness.run_steps(3);
+    w.key(Modifiers::NONE, Key::S);
+    let text = |w: &mut Window| w.project().over[0][0].text().unwrap().text.clone();
+    assert_eq!(text(&mut w), "Sunday best");
+    assert_eq!(w.lengths(), [6.0]);
+    w.shot("09-text");
+    w.click("Box");
+    // Leaving the text box and coming back to the timeline works as usual.
+    let at = w.on(1, 2.0);
+    w.click_at(at);
+    w.key(Modifiers::NONE, Key::S);
+    assert_eq!(w.project().over[0].len(), 2);
+}
+
+#[test]
+fn many_things_at_once() {
+    let m = media();
+    let mut w = Window::with_clips("many", &[&m.wide, &m.phone]);
+    w.app().set_language(Lang::TraditionalChinese);
+    w.import(&[&m.song], Place::Main);
+    assert_eq!(w.project().sound.len(), 1);
+    assert_eq!(w.lengths(), [6.0, 4.0]);
+    let at = w.at(1.0);
+    w.click_at(at);
+    w.import(&[&m.photo], Place::OnTop);
+    w.import(&[&m.logo], Place::OnTop);
+    assert_eq!(w.project().over.len(), 2);
+    w.key(Modifiers::NONE, Key::T);
+    w.harness.event(Event::Text("Hello \u{4F60}\u{597D}".to_owned()));
+    w.harness.run_steps(3);
+    let at = w.on(-1, 5.0);
+    w.click_at(at);
+    assert!(w.selected().is_sound());
+    let at = w.at(2.0);
+    w.click_at(at);
+    w.shot("10-many");
+    // Everything plays, and the movie ends with the picture.
+    w.key(Modifiers::NONE, Key::Space);
+    w.wait_for("playback", |w| w.position() > 3.0);
+    w.key(Modifiers::NONE, Key::Space);
+    assert!(!w.app().player().is_playing());
+    assert!((w.project().total() - 10.0).abs() < 0.05);
 }
 
 #[test]
@@ -237,7 +433,6 @@ fn playing_and_pausing() {
     assert!(w.app().player().is_playing());
     // Plays across the cut at 4 s.
     w.wait_for("playback to pass the cut", |w| w.position() > 4.6);
-    w.shot("06-playing");
     w.key(Modifiers::NONE, Key::Space);
     assert!(!w.app().player().is_playing());
     let stopped = w.position();
@@ -254,16 +449,13 @@ fn playing_and_pausing() {
 #[test]
 fn exporting_from_the_window() {
     let m = media();
-    let mut w = Window::with_clips("export", &[&m.wide, &m.phone]);
     let chinese = Lang::TraditionalChinese.text();
+    let mut w = Window::with_clips("export", &[&m.wide, &m.phone]);
     w.app().set_language(Lang::TraditionalChinese);
     w.harness.run_steps(3);
-    let at = w.at(8.0);
-    w.click_at(at);
-    w.shot("07-editor-zh");
     w.key(Modifiers::COMMAND, Key::E);
     w.harness.get_by_label_contains(chinese.export_title);
-    w.shot("08-export-setup");
+    w.shot("11-export-setup");
     w.click(chinese.cancel);
     // Refuses to overwrite a source video.
     let before = std::fs::metadata(&m.wide).unwrap().len();
@@ -277,7 +469,6 @@ fn exporting_from_the_window() {
     w.harness.run_steps(2);
     w.wait_for("the export", |w| w.harness.query_by_label_contains(chinese.export_done).is_some());
     assert!(out.with_extension("mp4").is_file());
-    w.shot("09-export-done");
 }
 
 #[test]
@@ -286,12 +477,11 @@ fn bad_and_missing_files() {
     let mut w = Window::with_clips("bad", &[&m.not_a_video, &m.wide]);
     assert_eq!(w.lengths(), [6.0]);
     w.harness.get_by_label_contains("notes.txt");
-    w.shot("10-not-a-video");
 
     // A video that disappears later is kept on the timeline and marked.
     let copy = w.dir.join("copy.mp4");
     std::fs::copy(&m.silent, &copy).unwrap();
-    w.import(&[&copy]);
+    w.import(&[&copy], Place::Main);
     std::fs::remove_file(&copy).unwrap();
     let mut again = Window::open_in(w.dir.clone(), true);
     assert_eq!(again.lengths(), [6.0, 3.0]);
@@ -299,12 +489,11 @@ fn bad_and_missing_files() {
     again.click_at(at);
     again.key(Modifiers::COMMAND, Key::E);
     again.harness.get_by_label_contains("moved or deleted");
-    again.shot("11-missing-file");
+    again.shot("12-missing-file");
 }
 
 #[test]
 fn without_ffmpeg() {
-    let mut w = Window::open_in(folder("no-ffmpeg"), false);
+    let w = Window::open_in(folder("no-ffmpeg"), false);
     w.harness.get_by_label_contains("One more thing to install");
-    w.shot("12-no-ffmpeg");
 }
