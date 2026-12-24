@@ -69,7 +69,7 @@ struct Toast {
     until: Instant,
 }
 
-pub struct CutDesk {
+pub struct QuickCut {
     ctx: egui::Context,
     tools: Option<Tools>,
     speech: Option<Speech>,
@@ -99,20 +99,20 @@ pub struct CutDesk {
     messages: (Sender<Message>, Receiver<Message>),
 }
 
-impl CutDesk {
+impl QuickCut {
     pub fn new(
         ctx: &egui::Context,
         tools: Option<Tools>,
         store: Option<Store>,
         with_sound: bool,
-    ) -> CutDesk {
+    ) -> QuickCut {
         theme::apply(ctx);
         let settings = store.as_ref().map(Store::load_settings).unwrap_or_default();
         let project = store.as_ref().map(Store::load_project).unwrap_or_default();
         if let Some(store) = &store {
             store.remove_unused_voices(&project);
         }
-        let mut app = CutDesk {
+        let mut app = QuickCut {
             ctx: ctx.clone(),
             player: Player::new(ctx, tools.clone(), with_sound),
             previews: tools.clone().map(|t| Previews::new(ctx, t)),
@@ -1380,7 +1380,7 @@ impl CutDesk {
     }
 }
 
-impl eframe::App for CutDesk {
+impl eframe::App for QuickCut {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.draw(ui);
     }

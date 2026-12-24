@@ -1,15 +1,15 @@
 //! Drives the real window contents with simulated mouse and keyboard, off screen.
-//! Set CUTDESK_SHOTS to a folder to also save screenshots.
+//! Set QUICKCUT_SHOTS to a folder to also save screenshots.
 
 mod common;
 
 use common::{folder, media, tools};
-use cutdesk::app::{CutDesk, Place};
-use cutdesk::job::Failure;
-use cutdesk::lang::Lang;
-use cutdesk::model::{Backdrop, Clip, Project};
-use cutdesk::speech::Line;
-use cutdesk::store::Store;
+use quickcut::app::{QuickCut, Place};
+use quickcut::job::Failure;
+use quickcut::lang::Lang;
+use quickcut::model::{Backdrop, Clip, Project};
+use quickcut::speech::Line;
+use quickcut::store::Store;
 use eframe::egui::{Event, Key, Modifiers, PointerButton, Pos2, Role, Vec2, pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{By, Queryable};
@@ -19,10 +19,10 @@ use std::time::{Duration, Instant};
 const SIZE: Vec2 = vec2(1320.0, 840.0);
 /// The test window has an empty margin around its contents.
 const MARGIN: f32 = 8.0;
-const TIMELINE: f32 = SIZE.x - MARGIN * 2.0 - cutdesk::inspector::WIDTH;
+const TIMELINE: f32 = SIZE.x - MARGIN * 2.0 - quickcut::inspector::WIDTH;
 
 struct Window {
-    harness: Harness<'static, Option<CutDesk>>,
+    harness: Harness<'static, Option<QuickCut>>,
     dir: PathBuf,
     /// Timeline points per second, fixed at the last import.
     zoom: f32,
@@ -36,13 +36,13 @@ impl Window {
     fn open_in(dir: PathBuf, with_ffmpeg: bool) -> Window {
         let store_dir = dir.clone();
         let mut harness = Harness::builder().with_size(SIZE).wgpu().build_ui_state(
-            move |ui, app: &mut Option<CutDesk>| match app {
+            move |ui, app: &mut Option<QuickCut>| match app {
                 Some(app) => app.draw(ui),
                 // Fonts take effect on the next frame, so draw nothing on the first one.
                 None => {
                     let store = Store::new(store_dir.clone());
                     let tools = with_ffmpeg.then(tools);
-                    *app = Some(CutDesk::new(ui.ctx(), tools, Some(store), false));
+                    *app = Some(QuickCut::new(ui.ctx(), tools, Some(store), false));
                 }
             },
             None,
@@ -64,7 +64,7 @@ impl Window {
         self.zoom = ((TIMELINE - 60.0) / total).min(120.0);
     }
 
-    fn app(&mut self) -> &mut CutDesk {
+    fn app(&mut self) -> &mut QuickCut {
         self.harness.state_mut().as_mut().unwrap()
     }
 
@@ -195,7 +195,7 @@ impl Window {
     }
 
     fn shot(&mut self, name: &str) {
-        let Some(dir) = std::env::var_os("CUTDESK_SHOTS") else { return };
+        let Some(dir) = std::env::var_os("QUICKCUT_SHOTS") else { return };
         self.settle();
         let image = self.harness.render().expect("render");
         image.save(Path::new(&dir).join(format!("{name}.png"))).unwrap();
@@ -619,7 +619,7 @@ fn voice_files(w: &Window) -> usize {
 /// Uses the English voice that comes with Windows, so nothing is downloaded.
 #[test]
 fn text_to_speech() {
-    if !cutdesk::voice::windows_voices().iter().any(|offer| offer.language.starts_with("en")) {
+    if !quickcut::voice::windows_voices().iter().any(|offer| offer.language.starts_with("en")) {
         return;
     }
     let m = media();
@@ -683,7 +683,7 @@ fn text_to_speech() {
 
 #[test]
 fn subtitles_are_read_aloud() {
-    if !cutdesk::voice::windows_voices().iter().any(|offer| offer.language.starts_with("en")) {
+    if !quickcut::voice::windows_voices().iter().any(|offer| offer.language.starts_with("en")) {
         return;
     }
     let m = media();
@@ -725,7 +725,7 @@ fn text_to_speech_in_chinese() {
     w.harness.run_steps(3);
     w.shot("21-voices-chinese");
     // Every natural voice is listed, and choosing one that is not there yet offers to load it.
-    let natural = cutdesk::voice::natural_voices();
+    let natural = quickcut::voice::natural_voices();
     let one = t.voice_name(&natural[0]);
     for offer in &natural {
         w.harness.get_by_label(&t.voice_name(offer));

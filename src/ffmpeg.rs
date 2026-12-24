@@ -16,7 +16,7 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// Looks next to CutDesk, then on PATH, then where winget installs it.
+    /// Looks next to QuickCut, then on PATH, then where winget installs it.
     pub fn find() -> Option<Tools> {
         let mut dirs = Vec::new();
         if let Some(dir) = std::env::current_exe().ok().as_deref().and_then(Path::parent) {
@@ -50,7 +50,7 @@ impl Tools {
         cmd
     }
 
-    /// Reads the facts about a file, or `None` if CutDesk cannot use it.
+    /// Reads the facts about a file, or `None` if QuickCut cannot use it.
     pub fn probe(&self, path: &Path) -> Option<Media> {
         let output = quiet_command(&self.ffprobe)
             .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])

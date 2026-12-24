@@ -5,7 +5,7 @@ fn main() {
     #[cfg(windows)]
     {
         let mut resource = winresource::WindowsResource::new();
-        resource.set_icon("assets/icon.ico").set("ProductName", "CutDesk");
+        resource.set_icon("assets/icon.ico").set("ProductName", "QuickCut");
         if let Err(error) = resource.compile() {
             // The app works without an icon, so do not stop the build.
             println!("cargo::warning=no program icon: {error}");

@@ -467,7 +467,7 @@ static ENGLISH: Text = Text {
     subtitles_from: "From {name}, {time} long",
     spoken_language: "Language",
     spoken_auto: "Find out by itself",
-    first_download: "The first time, CutDesk downloads a speech model of {size} MB. \
+    first_download: "The first time, QuickCut downloads a speech model of {size} MB. \
                      After that it works without internet. Your sound stays on this computer.",
     start: "Start",
     download_and_start: "Download and start",
@@ -529,17 +529,17 @@ static ENGLISH: Text = Text {
     close: "Close",
     export_failed: "The export did not work",
     back: "Back",
-    busy_exporting: "Cancel the export before closing CutDesk.",
+    busy_exporting: "Cancel the export before closing QuickCut.",
 
     reading: "Reading files",
-    not_a_video: "Could not add {name}. CutDesk cannot read it.",
+    not_a_video: "Could not add {name}. QuickCut cannot read it.",
     cleared: "Timeline cleared. Undo brings it back.",
     cannot_replace_source: "That file is one of your original files. Pick another name.",
     missing_files: "Some files were moved or deleted. Put them back, or delete the red clips.",
     cannot_save: "Your work could not be saved: {error}",
 
     ffmpeg_title: "One more thing to install",
-    ffmpeg_body: "CutDesk uses the free program FFmpeg to read and write videos. \
+    ffmpeg_body: "QuickCut uses the free program FFmpeg to read and write videos. \
                   Open Terminal, paste this command, and press Enter:",
     copy_command: "Copy command",
     copied: "Copied",
@@ -741,14 +741,14 @@ static TRADITIONAL_CHINESE: Text = Text {
     busy_exporting: "影片還在匯出，要關閉請先按取消。",
 
     reading: "讀取檔案中",
-    not_a_video: "無法加入 {name}，CutDesk 讀不了這個檔案。",
+    not_a_video: "無法加入 {name}，QuickCut 讀不了這個檔案。",
     cleared: "時間軸已清空，按「復原」可以找回來。",
     cannot_replace_source: "這是你的原始檔案，請換一個檔名。",
     missing_files: "有些檔案被移動或刪除了。請放回原位，或刪掉紅色的片段。",
     cannot_save: "無法儲存進度：{error}",
 
     ffmpeg_title: "還需要安裝一個東西",
-    ffmpeg_body: "CutDesk 用免費程式 FFmpeg 來讀寫影片。\
+    ffmpeg_body: "QuickCut 用免費程式 FFmpeg 來讀寫影片。\
                   請打開「終端機」，貼上這行指令後按 Enter：",
     copy_command: "複製指令",
     copied: "已複製",

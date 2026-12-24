@@ -368,7 +368,7 @@ fn say_word(word: &str, words: &HashSet<String>) -> String {
     if knows(word) {
         return word.to_owned();
     }
-    // "CutDesk" is "Cut Desk".
+    // "QuickCut" is "Quick Cut".
     let mut parts: Vec<String> = Vec::new();
     let mut was_lower = false;
     for c in word.chars() {
@@ -446,7 +446,7 @@ mod tests {
 
     fn spell(text: &str) -> String {
         let known = [
-            "cut", "desk", "live", "stream", "open", "press", "video", "it's", "a", "i", "phone",
+            "quick", "cut", "live", "stream", "open", "press", "video", "it's", "a", "i", "phone",
             "the", "is", "youtube", "welcome", "to",
         ];
         spell_out(text, &known.map(str::to_owned).into())
@@ -454,13 +454,13 @@ mod tests {
 
     #[test]
     fn unknown_words_are_not_left_out() {
-        assert_eq!(spell("Welcome to CutDesk"), "Welcome to Cut Desk");
+        assert_eq!(spell("Welcome to QuickCut"), "Welcome to Quick Cut");
         assert_eq!(spell("the livestream"), "the live stream");
         assert_eq!(spell("press Ctrl"), "press C T R L");
         assert_eq!(spell("open USB"), "open U S B");
         assert_eq!(spell("It\u{2019}s YouTube"), "It's YouTube");
         assert_eq!(spell("iPhone"), "i Phone");
-        assert_eq!(spell("\u{6253}\u{5F00}CutDesk\u{3002}"), "\u{6253}\u{5F00}Cut Desk\u{3002}");
+        assert_eq!(spell("\u{6253}\u{5F00}QuickCut\u{3002}"), "\u{6253}\u{5F00}Quick Cut\u{3002}");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Long work in the background, with progress and a way to stop it, and downloads of what it
 //! needs the first time.
 
+use crate::store::app_folder;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{Read, Seek, Write};
@@ -153,8 +154,7 @@ pub struct Kit {
 impl Kit {
     /// The usual place for a kit.
     pub fn default_dir(name: &str) -> Option<PathBuf> {
-        let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("HOME"))?;
-        Some(PathBuf::from(base).join("CutDesk").join(name))
+        Some(app_folder("LOCALAPPDATA")?.join(name))
     }
 
     pub fn is_installed(&self) -> bool {
@@ -339,7 +339,7 @@ mod tests {
             sha256: "0000",
             contents: None,
         };
-        let dir = std::env::temp_dir().join(format!("cutdesk-damaged-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("quickcut-damaged-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let part = dir.join("voice.bin.part");
         std::fs::write(&part, vec![7; item.size as usize]).unwrap();

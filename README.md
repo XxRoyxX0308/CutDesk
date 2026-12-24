@@ -1,4 +1,4 @@
-# CutDesk
+# QuickCut
 
 A simple video editor for Windows, written in Rust. Drop in videos, cut them,
 combine several in one picture, add text and music, and export an MP4.
@@ -53,19 +53,19 @@ The movie ends with the picture, so long music is cut off.
 | Scroll the timeline | Mouse wheel, or `Alt` + wheel for up and down |
 | Export | `Ctrl+E` |
 
-Work is saved by itself in `%APPDATA%\CutDesk` and comes back the next time the
-app opens. CutDesk never changes the original files.
+Work is saved by itself in `%APPDATA%\QuickCut` and comes back the next time the
+app opens. QuickCut never changes the original files.
 
 ## Subtitles
 
-CutDesk listens to the selected clip and puts every line where it is said. To use
+QuickCut listens to the selected clip and puts every line where it is said. To use
 only a part of a clip, cut it first. Correct the words in the list on the right.
 Style, size and place change for all subtitles together, unless you turn that off.
 Subtitles follow their clip when it is moved, cut or sped up. Making them again
 replaces them.
 
-The first time, CutDesk downloads [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
-and a speech model to `%LOCALAPPDATA%\CutDesk\speech`, 584 MB in total. After that
+The first time, QuickCut downloads [whisper.cpp](https://github.com/ggml-org/whisper.cpp)
+and a speech model to `%LOCALAPPDATA%\QuickCut\speech`, 584 MB in total. After that
 it works without internet, and the sound never leaves the computer. Delete that
 folder to get the space back.
 
@@ -83,11 +83,11 @@ There are two kinds of voices:
 - The natural voices, for Mandarin and English, come from the model
   [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M-v1.1-zh), run by
   [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). Both are free under the
-  Apache 2.0 license. CutDesk downloads them once, 405 MB, to
-  `%LOCALAPPDATA%\CutDesk\voice`.
+  Apache 2.0 license. QuickCut downloads them once, 405 MB, to
+  `%LOCALAPPDATA%\QuickCut\voice`.
 
 Either way, the text never leaves the computer. Sound files for a project are in
-`%APPDATA%\CutDesk\voices`, and those no longer used are deleted at the next start.
+`%APPDATA%\QuickCut\voices`, and those no longer used are deleted at the next start.
 
 ## Building
 
@@ -98,14 +98,14 @@ FFmpeg:
     cargo run --release
 
 To run on a computer without FFmpeg installed, put `ffmpeg.exe` and
-`ffprobe.exe` in the same folder as `cutdesk.exe`.
+`ffprobe.exe` in the same folder as `quickcut.exe`.
 
 ## Tests
 
     cargo test
 
 The tests make their own small videos with FFmpeg and drive the real window
-contents off screen. Set `CUTDESK_SHOTS` to an existing folder to save
+contents off screen. Set `QUICKCUT_SHOTS` to an existing folder to save
 screenshots. The tests for the sound device, speed, speech and natural voices run
 only when asked for. The last two download their models:
 

@@ -1,4 +1,4 @@
-//! CutDesk, a simple video editor.
+//! QuickCut, a simple video editor.
 //!
 //! - `model`: the project and everything that can be done to it
 //! - `ffmpeg`: reading files through FFmpeg

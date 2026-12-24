@@ -3,14 +3,14 @@
 mod common;
 
 use common::{folder, media, tools};
-use cutdesk::export::{Export, Outcome};
-use cutdesk::ffmpeg::{Pixels, read_peaks, write_wav};
-use cutdesk::job::{Failure, Job, Phase};
-use cutdesk::model::{Aspect, Backdrop, Content, Edge, Fps, Kind, Project, Target, TextStyle};
-use cutdesk::player::Player;
-use cutdesk::render::{self, Scene, Studio};
-use cutdesk::speech::{Speech, Spoken, Task};
-use cutdesk::voice::{self, NATURAL, Script, Speaker, Voices};
+use quickcut::export::{Export, Outcome};
+use quickcut::ffmpeg::{Pixels, read_peaks, write_wav};
+use quickcut::job::{Failure, Job, Phase};
+use quickcut::model::{Aspect, Backdrop, Content, Edge, Fps, Kind, Project, Target, TextStyle};
+use quickcut::player::Player;
+use quickcut::render::{self, Scene, Studio};
+use quickcut::speech::{Speech, Spoken, Task};
+use quickcut::voice::{self, NATURAL, Script, Speaker, Voices};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -345,11 +345,11 @@ fn playback_can_start_anywhere() {
 
 /// Needs a real sound device, so it only runs when asked for:
 /// `cargo test --release --test engine -- --ignored --nocapture`
-/// Set CUTDESK_SAMPLE to try another video.
+/// Set QUICKCUT_SAMPLE to try another video.
 #[test]
 #[ignore]
 fn the_sound_card_keeps_time() {
-    let sample = std::env::var_os("CUTDESK_SAMPLE").map(std::path::PathBuf::from);
+    let sample = std::env::var_os("QUICKCUT_SAMPLE").map(std::path::PathBuf::from);
     let mut p = project(&[sample.as_deref().unwrap_or(&media().wide)]);
     p.split(1, 1.5).unwrap();
     // A busy movie: three videos at once, a title and music.
@@ -543,8 +543,8 @@ fn natural_voices_can_be_understood() {
     // "Today we go to Taipei, and it is eighteen degrees." Traditional characters, a number,
     // and an English word that is in no dictionary.
     let chinese = "\u{4ECA}\u{5929}\u{6211}\u{5011}\u{53BB}\u{53F0}\u{5317}\u{FF0C}\u{6C23}\u{6EAB}18\u{5EA6}\u{3002}\
-                   \u{6253}\u{958B}CutDesk\u{3002}";
-    let english = "Open CutDesk and press 3 buttons.";
+                   \u{6253}\u{958B}QuickCut\u{3002}";
+    let english = "Open QuickCut and press 3 buttons.";
     for (number, language, ..) in NATURAL {
         let is_chinese = language.starts_with("zh");
         let text = if is_chinese { chinese } else { english };

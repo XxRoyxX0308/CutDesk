@@ -154,8 +154,8 @@ fn write_file(
     let fps = project.fps();
 
     // Work in temporary files next to the target. The real name appears only once it is complete.
-    let sound = TempFile(path.with_extension("cutdesk-sound.m4a"));
-    let picture = TempFile(path.with_extension("cutdesk-part.mp4"));
+    let sound = TempFile(path.with_extension("quickcut-sound.m4a"));
+    let picture = TempFile(path.with_extension("quickcut-part.mp4"));
 
     let mut cmd = tools.ffmpeg();
     cmd.args(["-y", "-f", "f32le", "-ac", "2", "-ar", &RATE.to_string(), "-i", "pipe:0"])

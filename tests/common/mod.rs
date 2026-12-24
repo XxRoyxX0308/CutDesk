@@ -1,7 +1,7 @@
 //! Makes small test videos once per test program.
 #![allow(dead_code)]
 
-use cutdesk::ffmpeg::Tools;
+use quickcut::ffmpeg::Tools;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -11,7 +11,7 @@ pub fn tools() -> Tools {
 
 /// An empty folder for one test. The place is always the same, so old files do not pile up.
 pub fn folder(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join("cutdesk-test").join(env!("CARGO_CRATE_NAME")).join(name);
+    let dir = std::env::temp_dir().join("quickcut-test").join(env!("CARGO_CRATE_NAME")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
